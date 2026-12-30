@@ -11,15 +11,26 @@ const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
 const GEMINI_VISION_MODEL = process.env.GEMINI_VISION_MODEL || GEMINI_MODEL;
 
-// Verifier settings (defaults reuse the same AI with a separate QA job)
+// Verifier & triple-check settings (defaults reuse the active model with separate QA jobs)
 const ENABLE_VERIFIER = String(process.env.ENABLE_VERIFIER ?? "true").trim().toLowerCase() !== "false";
 const VERIFIER_MODEL = String(process.env.VERIFIER_MODEL || "").trim(); // Empty = reuse active draft model
 const VERIFIER_MODE = String(process.env.VERIFIER_MODE || "smart").trim().toLowerCase(); // "smart" | "always"
 const DRAFT_THINKING_LEVEL = String(process.env.DRAFT_THINKING_LEVEL || "LOW").trim().toUpperCase();
 const VERIFIER_THINKING_LEVEL = String(process.env.VERIFIER_THINKING_LEVEL || "MEDIUM").trim().toUpperCase();
 
+// Triple-check settings: Blind Draft A + Blind Draft B -> Pass 3 Judge (reuses existing sparse-patch verifier)
+const ENABLE_TRIPLE_CHECK = String(process.env.ENABLE_TRIPLE_CHECK ?? "true").trim().toLowerCase() !== "false";
+const SECOND_DRAFT_MODEL = String(process.env.SECOND_DRAFT_MODEL || "").trim(); // Empty = reuse active draft model
+const SECOND_DRAFT_THINKING_LEVEL = String(process.env.SECOND_DRAFT_THINKING_LEVEL || DRAFT_THINKING_LEVEL).trim().toUpperCase();
+const JUDGE_ONLY_ON_DISAGREEMENT = String(process.env.JUDGE_ONLY_ON_DISAGREEMENT ?? "false").trim().toLowerCase() === "true";
+const TRIPLE_CHECK_BUDGET_MS = Math.max(15000, Number(process.env.TRIPLE_CHECK_BUDGET_MS) || 55000);
+
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB per image
+const MAX_INVESTIGATION_STATE_CHARS = 65536; // Matches MechanixCloud.kt MAX_INVESTIGATION_STATE_CHARS
+const LOOP_BREAKER_MIN_TEXT_TURNS = 5;
+const LOOP_BREAKER_MAX_TURNS = 6;
+const LOOP_BREAKER_STALL_TURNS = 2;
 
 if (!GEMINI_API_KEY) {
   console.warn(
@@ -63,6 +74,9 @@ const DEFAULT_MEDIUM_CAUTION =
 const DEFAULT_DIY_VERIFICATION_DISCLAIMER =
   "AI-generated guide — not verified against factory service manuals. Verify exact fluid types, capacities, torque specs, and procedures in your vehicle's owner's manual or factory service manual before buying parts or starting work.";
 
+const DEFAULT_TEST_VERIFICATION_DISCLAIMER =
+  "Diagnostic check only — not a final repair. Verify steps in your vehicle's service manual and stop immediately if you notice fuel leaks, exposed wiring, or unsafe conditions.";
+
 const VALID_SEVERITIES = new Set(["LOW", "MEDIUM", "DO_NOT_DRIVE"]);
 const VALID_CHOICES = new Set(["DIY", "MECHANIC"]);
 const VALID_BASIC_CHECK_STATUSES = new Set(["NEEDED", "COMPLETED", "NOT_APPLICABLE"]);
@@ -79,6 +93,21 @@ const VALID_BATTERY_CHECK_STATUSES = new Set([
   "OK_SEATED",
   "UNCLEAR",
   "NOT_APPLICABLE",
+]);
+const VALID_DIAGNOSTIC_STATUSES = new Set([
+  "CLARIFYING",
+  "PART_LOCATION",
+  "PRELIMINARY_OPTIONS",
+  "CONFIRMED",
+]);
+const VALID_DIAGNOSTIC_PHASES = new Set([
+  "GATHERING_SYMPTOMS",
+  "NARROWING_HYPOTHESES",
+  "VERIFYING_LEAD_CAUSE",
+  "CONFIRMED",
+  "INCONCLUSIVE_INSPECT_SHOP",
+  "PART_LOCATION",
+  "SAFETY_STOP",
 ]);
 const VALID_THINKING_LEVELS = new Set(["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"]);
 
@@ -120,6 +149,17 @@ const KNOWN_VEHICLE_MAKES = [
   "Rivian",
   "Lucid",
 ];
+
+// Matches explicit requests to see how to run a diagnostic check (including minor typos).
+const TEST_HOWTO_EXPLICIT_RE =
+  /\b(?:how\s+(?:do|can|should|would)\s+i\s+(?:do|doo|check|test|verify|inspect|measure|listen|tell|run)|(?:don'?t|dont|idk|dunno|not\s+sure|no\s+idea)\s+(?:know\s+)?how\s+to\s+(?:do|doo|check|test|verify|inspect|measure|run))\b/i;
+
+// Matches short phrases like "I don't know how" when a suggested or pending test is active.
+const TEST_HOWTO_SHORT_RE =
+  /\b(?:(?:i\s+)?(?:don'?t|dont|dunno)\s+(?:know\s+)?how|idk\s+how|not\s+sure\s+how|no\s+idea\s+how|show\s+me\s+how|walk\s+me\s+through|guide\s+me\s+through|teach\s+me\s+how|how\s+to\s+(?:do|doo)\s+(?:this|that|it)|never\s+done\s+(?:this|that|one|a\s+test))\b(?!\s+(?:to\s+)?(?:fix|replace|repair|buy|order|pay|afford))/i;
+
+const TEST_RESULT_MESSAGE_RE =
+  /^\s*(?:test\s+result|couldn'?t\s+complete\s+test)\s*\(([^)]+)\)/i;
 
 // =========================================================
 // UPLOAD, JSON, THINKING & ERROR HELPERS
@@ -288,7 +328,7 @@ function formatFriendlyError(err, modelUsed = GEMINI_MODEL) {
     return "AI servers are temporarily busy — please tap Send to try again.";
   }
   if (lower.includes("not found") && lower.includes("model")) {
-    return `Configured AI model (${modelUsed}) was not found — check GEMINI_MODEL / GEMINI_VISION_MODEL / VERIFIER_MODEL in .env.`;
+    return `Configured AI model (${modelUsed}) was not found — check GEMINI_MODEL / GEMINI_VISION_MODEL / SECOND_DRAFT_MODEL / VERIFIER_MODEL in .env.`;
   }
   return "Something went wrong on the server — please try again.";
 }
@@ -430,10 +470,68 @@ function toStringArray(raw) {
   return raw.map((item) => String(item ?? "").trim()).filter(Boolean);
 }
 
+function dedupeStringArray(raw, maxLen = null) {
+  const seen = new Set();
+  const out = [];
+  for (const item of toStringArray(raw)) {
+    const key = item.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+    if (maxLen && out.length >= maxLen) break;
+  }
+  return out;
+}
+
 function clampConfidence(raw) {
   const num = Number(raw);
   if (!Number.isFinite(num)) return 0;
   return Math.max(0, Math.min(100, Math.round(num)));
+}
+
+function normalizeDiagnosticPhase(raw) {
+  const cleaned = String(raw || "").trim().toUpperCase();
+  return VALID_DIAGNOSTIC_PHASES.has(cleaned) ? cleaned : "";
+}
+
+function sanitizeSuggestedTest(raw, { fallback = null } = {}) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const title = String(raw.title || "").trim().slice(0, 120);
+  const reason = String(raw.reason || "").trim().slice(0, 280);
+  const quickResults = dedupeStringArray(raw.quickResults, 4)
+    .map((item) => item.slice(0, 100))
+    .filter(Boolean);
+
+  if (!title) return null;
+
+  return {
+    title,
+    reason: reason || fallback?.reason || "",
+    quickResults:
+      quickResults.length > 0
+        ? quickResults
+        : Array.isArray(fallback?.quickResults)
+        ? fallback.quickResults.slice(0, 4)
+        : [],
+    autoOpenGuide: false,
+  };
+}
+
+function extractTestTitleFromResultMessage(message) {
+  const match = TEST_RESULT_MESSAGE_RE.exec(String(message || ""));
+  return match ? match[1].trim() : "";
+}
+
+function isTestResultMessage(message) {
+  return Boolean(extractTestTitleFromResultMessage(message));
+}
+
+function userRequestedTestHowTo(message, { hasActiveOrPriorTest = false } = {}) {
+  const text = String(message || "").trim();
+  if (!text || isTestResultMessage(text)) return false;
+  if (TEST_HOWTO_EXPLICIT_RE.test(text)) return true;
+  if (hasActiveOrPriorTest && TEST_HOWTO_SHORT_RE.test(text)) return true;
+  return false;
 }
 
 function sanitizeBoundingBox(rawBox, hasCurrentImage, aiHasTargetBox) {
@@ -509,7 +607,7 @@ function parseOptionalBoolean(val) {
   return null;
 }
 
-function matchesUnnegated(text, pattern, negatedPrefixWindow = 32) {
+function matchesUnnegated(text, pattern, negatedPrefixWindow = 40) {
   const flags = pattern.flags.includes("g") ? pattern.flags : pattern.flags + "g";
   const re = new RegExp(pattern.source, flags);
   let m;
@@ -517,7 +615,7 @@ function matchesUnnegated(text, pattern, negatedPrefixWindow = 32) {
     const start = Math.max(0, m.index - negatedPrefixWindow);
     const before = text.slice(start, m.index);
     if (
-      /\b(?:no|not|never|without|isn't|aren't|doesn't|didn't|wasn't|don't|none)\s+(?:[\w']+\s+){0,2}$/.test(
+      /\b(?:no|not|never|without|isn't|aren't|doesn't|didn't|wasn't|don't|none)\s+(?:[\w']+\s+){0,3}$/.test(
         before
       )
     ) {
@@ -526,6 +624,211 @@ function matchesUnnegated(text, pattern, negatedPrefixWindow = 32) {
     return true;
   }
   return false;
+}
+
+// =========================================================
+// V3 / V4 INVESTIGATION STATE HELPERS
+// =========================================================
+
+function createEmptyInvestigationState() {
+  return {
+    phase: "",
+    leadingHypothesis: "",
+    alternateHypotheses: [],
+    ruledOut: [],
+    confirmedFacts: [],
+    openQuestions: [],
+    questionsAsked: [],
+    pendingTest: null,
+    turnsInvestigating: 0,
+    turnsWithoutProgress: 0,
+    lastConfidence: 0,
+    fluidLevelStatus: "NOT_APPLICABLE",
+    batteryCheckStatus: "NOT_APPLICABLE",
+    basicChecksStatus: "NOT_APPLICABLE",
+  };
+}
+
+function parsePriorInvestigationState(raw) {
+  const empty = createEmptyInvestigationState();
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed || !trimmed.startsWith("{") || trimmed.length > MAX_INVESTIGATION_STATE_CHARS) {
+    return empty;
+  }
+
+  let obj;
+  try {
+    obj = JSON.parse(trimmed);
+  } catch {
+    return empty;
+  }
+
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return empty;
+  }
+
+  const rawFluid = String(obj.fluidLevelStatus || "").trim().toUpperCase();
+  const rawBattery = String(obj.batteryCheckStatus || "").trim().toUpperCase();
+  const rawBasic = String(obj.basicChecksStatus || "").trim().toUpperCase();
+  const rawTurns = Number(obj.turnsInvestigating);
+  const rawStalled = Number(obj.turnsWithoutProgress);
+  const sanitizedPendingTest = sanitizeSuggestedTest(obj.pendingTest);
+
+  return {
+    phase: normalizeDiagnosticPhase(obj.phase),
+    leadingHypothesis: String(obj.leadingHypothesis || "").trim().slice(0, 200),
+    alternateHypotheses: dedupeStringArray(obj.alternateHypotheses, 3),
+    ruledOut: dedupeStringArray(obj.ruledOut, 8),
+    confirmedFacts: dedupeStringArray(obj.confirmedFacts, 10),
+    openQuestions: dedupeStringArray(obj.openQuestions, 3),
+    questionsAsked: dedupeStringArray(obj.questionsAsked, 12),
+    pendingTest: sanitizedPendingTest
+      ? {
+          title: sanitizedPendingTest.title,
+          reason: sanitizedPendingTest.reason,
+          quickResults: sanitizedPendingTest.quickResults,
+        }
+      : null,
+    turnsInvestigating: Number.isFinite(rawTurns) && rawTurns >= 0 ? Math.trunc(rawTurns) : 0,
+    turnsWithoutProgress: Number.isFinite(rawStalled) && rawStalled >= 0 ? Math.trunc(rawStalled) : 0,
+    lastConfidence: clampConfidence(obj.lastConfidence),
+    fluidLevelStatus: VALID_FLUID_LEVEL_STATUSES.has(rawFluid) ? rawFluid : "NOT_APPLICABLE",
+    batteryCheckStatus: VALID_BATTERY_CHECK_STATUSES.has(rawBattery) ? rawBattery : "NOT_APPLICABLE",
+    basicChecksStatus: VALID_BASIC_CHECK_STATUSES.has(rawBasic) ? rawBasic : "NOT_APPLICABLE",
+  };
+}
+
+function formatInvestigationStateForPrompt(state) {
+  const lines = [];
+  if (state.phase) lines.push(`- Prior phase: ${state.phase}`);
+  if (state.leadingHypothesis) {
+    lines.push(`- Prior leading hypothesis: ${state.leadingHypothesis} (last confidence: ${state.lastConfidence}%)`);
+  }
+  if (state.alternateHypotheses.length > 0) {
+    lines.push(`- Alternate suspects: ${state.alternateHypotheses.join("; ")}`);
+  }
+  if (state.confirmedFacts.length > 0) {
+    lines.push(`- Confirmed facts so far: ${state.confirmedFacts.join(" | ")}`);
+  }
+  if (state.ruledOut.length > 0) {
+    lines.push(`- Already ruled out (do NOT revisit without fresh conflicting evidence): ${state.ruledOut.join(" | ")}`);
+  }
+  if (state.questionsAsked.length > 0) {
+    lines.push(`- Questions already asked (do NOT repeat): ${state.questionsAsked.join(" | ")}`);
+  }
+  if (state.pendingTest?.title) {
+    lines.push(
+      `- Pending diagnostic test offered last turn: "${state.pendingTest.title}"${state.pendingTest.reason ? ` (${state.pendingTest.reason})` : ""}`
+    );
+  }
+  if (state.turnsWithoutProgress > 0) {
+    lines.push(`- Consecutive stalled turns: ${state.turnsWithoutProgress}`);
+  }
+  return lines.length > 0 ? lines.join("\n") : "None yet (fresh investigation)";
+}
+
+function trimInvestigationStateToLimit(state) {
+  let json = JSON.stringify(state);
+  if (json.length <= MAX_INVESTIGATION_STATE_CHARS) return json;
+
+  const trimmed = {
+    ...state,
+    leadingHypothesis: String(state.leadingHypothesis || "").slice(0, 140),
+    alternateHypotheses: state.alternateHypotheses.slice(0, 3).map((s) => s.slice(0, 100)),
+    ruledOut: state.ruledOut.slice(-6).map((s) => s.slice(0, 120)),
+    confirmedFacts: state.confirmedFacts.slice(-6).map((s) => s.slice(0, 140)),
+    openQuestions: state.openQuestions.slice(0, 3).map((s) => s.slice(0, 120)),
+    questionsAsked: state.questionsAsked.slice(-8).map((s) => s.slice(0, 120)),
+    pendingTest: state.pendingTest
+      ? {
+          title: String(state.pendingTest.title || "").slice(0, 100),
+          reason: String(state.pendingTest.reason || "").slice(0, 160),
+          quickResults: dedupeStringArray(state.pendingTest.quickResults, 4),
+        }
+      : null,
+  };
+  json = JSON.stringify(trimmed);
+  if (json.length <= MAX_INVESTIGATION_STATE_CHARS) return json;
+
+  return JSON.stringify({
+    phase: trimmed.phase,
+    leadingHypothesis: trimmed.leadingHypothesis,
+    turnsInvestigating: trimmed.turnsInvestigating,
+    turnsWithoutProgress: trimmed.turnsWithoutProgress,
+    lastConfidence: trimmed.lastConfidence,
+    fluidLevelStatus: trimmed.fluidLevelStatus,
+    batteryCheckStatus: trimmed.batteryCheckStatus,
+    basicChecksStatus: trimmed.basicChecksStatus,
+  });
+}
+
+function buildUpdatedInvestigationState({
+  priorState,
+  data,
+  confirmedFactsUpdate,
+  ruledOutCauses,
+  userTurnCount,
+  nextTurnsWithoutProgress,
+  completedTestTitle,
+}) {
+  const mergedConfirmedFacts = dedupeStringArray(
+    [...priorState.confirmedFacts, ...confirmedFactsUpdate].slice(-10),
+    10
+  );
+  const mergedRuledOut = dedupeStringArray(
+    [...priorState.ruledOut, ...ruledOutCauses].slice(-8),
+    8
+  );
+  const mergedQuestionsAsked = dedupeStringArray(
+    [...priorState.questionsAsked, ...data.whatsNeeded].slice(-12),
+    12
+  );
+
+  let nextPendingTest = null;
+  if (data.suggestedTest?.title) {
+    nextPendingTest = {
+      title: data.suggestedTest.title,
+      reason: data.suggestedTest.reason || "",
+      quickResults: data.suggestedTest.quickResults || [],
+    };
+  } else if (
+    !completedTestTitle &&
+    priorState.pendingTest?.title &&
+    (data.diagnosticStatus === "CLARIFYING" || data.diagnosticStatus === "PART_LOCATION")
+  ) {
+    nextPendingTest = priorState.pendingTest;
+  }
+
+  const state = {
+    phase: data.diagnosticPhase,
+    leadingHypothesis: String(data.primaryDiagnosis || "").trim().slice(0, 200),
+    alternateHypotheses: dedupeStringArray(data.possibleProblems, 3),
+    ruledOut: mergedRuledOut,
+    confirmedFacts: mergedConfirmedFacts,
+    openQuestions:
+      data.diagnosticStatus === "CLARIFYING" || data.diagnosticStatus === "PART_LOCATION"
+        ? dedupeStringArray(data.whatsNeeded, 3)
+        : [],
+    questionsAsked: mergedQuestionsAsked,
+    pendingTest: nextPendingTest,
+    turnsInvestigating: userTurnCount,
+    turnsWithoutProgress: nextTurnsWithoutProgress,
+    lastConfidence: data.confidence,
+    fluidLevelStatus:
+      data.fluidLevelStatus !== "NOT_APPLICABLE"
+        ? data.fluidLevelStatus
+        : priorState.fluidLevelStatus,
+    batteryCheckStatus:
+      data.batteryCheckStatus !== "NOT_APPLICABLE"
+        ? data.batteryCheckStatus
+        : priorState.batteryCheckStatus,
+    basicChecksStatus:
+      data.basicChecksStatus !== "NOT_APPLICABLE"
+        ? data.basicChecksStatus
+        : priorState.basicChecksStatus,
+  };
+
+  return trimInvestigationStateToLimit(state);
 }
 
 // =========================================================
@@ -677,15 +980,53 @@ function isMajorOrSafetyCriticalRepair(text) {
   return blockedPattern.test(lower);
 }
 
-function evaluateDiyAccess({ carInfo }) {
-  if (!isValidVehicleInfo(carInfo)) {
-    return {
-      diyAllowed: false,
-      diyBlockedReason:
-        "Enter your vehicle's Year, Make, and Model above before starting a DIY guide.",
-    };
+// DIY is never hard-locked; returns non-blocking advisory warning notes instead.
+function evaluateDiyAccess({
+  carInfo,
+  diagnosis,
+  confidence,
+  severity,
+  safetyLockActive,
+  isMajorOrSafetyCritical,
+  diagnosticStatus,
+  diagnosticPhase,
+}) {
+  const upperSeverity = String(severity || "").trim().toUpperCase();
+  const upperStatus = String(diagnosticStatus || "").trim().toUpperCase();
+  const upperPhase = normalizeDiagnosticPhase(diagnosticPhase);
+  const hasConfidence =
+    confidence !== undefined &&
+    confidence !== null &&
+    String(confidence).trim() !== "" &&
+    Number.isFinite(Number(confidence));
+  const safeConfidence = hasConfidence ? clampConfidence(confidence) : null;
+
+  let diyWarningNote = "";
+  if (safetyLockActive || upperSeverity === "DO_NOT_DRIVE") {
+    diyWarningNote =
+      "Safety warning active (Do Not Drive). Review carefully before doing any hands-on work — a tow or qualified technician inspection is strongly recommended.";
+  } else if (isMajorOrSafetyCritical || isMajorOrSafetyCriticalRepair(diagnosis)) {
+    diyWarningNote =
+      "Major or safety-critical system involved. This guide is provided for reference — having a qualified mechanic handle this repair is recommended.";
+  } else if (upperPhase === "INCONCLUSIVE_INSPECT_SHOP") {
+    diyWarningNote =
+      "Root cause isn't confirmed remotely. Verify the faulty part physically before buying replacements, or consider a shop inspection first.";
+  } else if (upperStatus && VALID_DIAGNOSTIC_STATUSES.has(upperStatus) && upperStatus !== "CONFIRMED") {
+    diyWarningNote =
+      "Preliminary diagnosis — physically confirm this issue first before buying parts or tearing anything down.";
+  } else if (hasConfidence && safeConfidence < 80) {
+    diyWarningNote =
+      `Preliminary confidence (${safeConfidence}%). Verify the suspected fault physically before replacing parts.`;
+  } else if (!isValidVehicleInfo(carInfo)) {
+    diyWarningNote =
+      "Year, Make, and Model weren't provided — steps and specs are general. Double-check exact fitment and procedures for your vehicle.";
   }
-  return { diyAllowed: true, diyBlockedReason: "" };
+
+  return {
+    diyAllowed: true,
+    diyBlockedReason: "",
+    diyWarningNote,
+  };
 }
 
 function extractVehicleMake(carInfo) {
@@ -835,22 +1176,525 @@ function buildClarifyFallbackText({ whatsGoingOn, whatsNeeded, optionalPhotoTip 
 }
 
 // =========================================================
-// PASS 2: ADVERSARIAL QA VERIFIER (SPARSE PATCH)
+// SHARED DIAGNOSIS SCHEMA + DRAFT A/B + PASS 3 JUDGE
 // =========================================================
 
-const VERIFIER_SYSTEM_INSTRUCTION = `You are a strict Senior Automotive QA Inspector reviewing a junior mechanic AI's draft diagnosis BEFORE a driver sees it.
-Your job is to FIND real flaws — do NOT rubber-stamp the draft.
+const DIAGNOSE_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    engineLayoutReasoning: { type: Type.STRING },
+    fluidObservationReasoning: {
+      type: Type.STRING,
+      description:
+        "If a fluid tank/dipstick is shown or discussed: list COLD vs HOT labels visible, user's temperature context, glare/flash washout notes, and where the dark liquid surface sits relative to the matching mark. Empty otherwise.",
+    },
+    bestGuessReasoning: {
+      type: Type.STRING,
+      description:
+        "Compare the top 2-3 plausible causes against the vehicle, symptoms, and checks. Choose the SINGLE most likely root cause and explain in 1-2 sentences why it beats the runner-up causes.",
+    },
+    diagnosticPhase: {
+      type: Type.STRING,
+      enum: [
+        "GATHERING_SYMPTOMS",
+        "NARROWING_HYPOTHESES",
+        "VERIFYING_LEAD_CAUSE",
+        "CONFIRMED",
+        "INCONCLUSIVE_INSPECT_SHOP",
+        "PART_LOCATION",
+        "SAFETY_STOP",
+      ],
+      description:
+        "Current investigative phase. Use CONFIRMED only when confidence >= 80 and backed by evidence; INCONCLUSIVE_INSPECT_SHOP when remote checks cannot confirm the culprit; SAFETY_STOP for confirmed Do Not Drive hazards; PART_LOCATION when guiding the user to locate a part.",
+    },
+    confirmedFactsUpdate: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description:
+        "0-3 concise new verified facts learned this turn from the user or current photo (do not repeat old facts). Empty if nothing new was confirmed.",
+    },
+    ruledOutCauses: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description:
+        "0-3 causes ruled out by checks, user corrections, or photos (e.g., 'Low power steering fluid'). Empty if none.",
+    },
+    visualSummary: {
+      type: Type.STRING,
+      description:
+        "If a current photo is attached: 1 crisp factual sentence stating the actual visible reading (e.g., 'Fluid sits near COLD MAX, well above COLD MIN.'). NEVER write vague filler like 'showing fluid levels'. Empty if no current photo.",
+    },
+    fluidLevelStatus: {
+      type: Type.STRING,
+      enum: ["LOW", "NORMAL", "HIGH", "UNCLEAR", "NOT_APPLICABLE"],
+    },
+    batteryCheckStatus: {
+      type: Type.STRING,
+      enum: ["CLAMP_OFF_OR_LOOSE", "CORRODED", "OK_SEATED", "UNCLEAR", "NOT_APPLICABLE"],
+    },
+    requiresBasicCheck: { type: Type.BOOLEAN },
+    basicChecksStatus: {
+      type: Type.STRING,
+      enum: ["NEEDED", "COMPLETED", "NOT_APPLICABLE"],
+    },
+    isPartLocationHelp: { type: Type.BOOLEAN },
+    forceShowOptions: { type: Type.BOOLEAN },
+    isSingleSpecificComponent: { type: Type.BOOLEAN },
+    isObviousSingleFault: { type: Type.BOOLEAN },
+    isMajorOrSafetyCritical: { type: Type.BOOLEAN },
+    isConfirmedPhysicalHazard: { type: Type.BOOLEAN },
+    confidence: { type: Type.INTEGER },
+    hasTargetBox: {
+      type: Type.BOOLEAN,
+      description:
+        "True ONLY if a current photo is attached AND the pictured part IS primaryDiagnosis (or the exact check part requested). False if diagnosing a different component not pictured (e.g., do not box the reservoir when diagnosing the pump).",
+    },
+    targetPartName: { type: Type.STRING },
+    box: {
+      type: Type.OBJECT,
+      properties: {
+        ymin: { type: Type.NUMBER },
+        xmin: { type: Type.NUMBER },
+        ymax: { type: Type.NUMBER },
+        xmax: { type: Type.NUMBER },
+      },
+      required: ["ymin", "xmin", "ymax", "xmax"],
+    },
+    primaryDiagnosis: {
+      type: Type.STRING,
+      description:
+        "EXACTLY ONE single component or fault — your #1 strongest educated guess (e.g., 'Failing Power Steering Pump' OR 'Trapped Air in Power Steering Lines'). May be empty during early GATHERING_SYMPTOMS if it is genuinely too soon to name one culprit. NEVER combine multiple causes with 'or', 'and/or', or '/'.",
+    },
+    possibleProblems: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description:
+        "1-3 short runner-up suspects strictly as lower-probability backups (do not repeat primaryDiagnosis blended with others).",
+    },
+    directAnswer: {
+      type: Type.STRING,
+      description:
+        "1-3 plain-English sentences answering any user question directly. If asked which of several causes it is or why multiple were mentioned, lead firmly with your single #1 bet (primaryDiagnosis), explain briefly why it tops the list, and label the others strictly as lower-likelihood backups.",
+    },
+    whatsGoingOn: {
+      type: Type.STRING,
+      description:
+        "1-2 short plain-English sentences summarizing your top suspicion based on everything shared so far.",
+    },
+    whatsNeeded: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description:
+        "1-3 descriptive, plain-English diagnostic questions (roughly 1-2 complete sentences each — NO terse stubs like 'Any leaks?' or 'Check spark?'). Each question MUST clearly state: (1) specifically what to check, look, or listen for without unexplained jargon, (2) when or where to check it (e.g., key-ON before cranking vs. while cranking, cold vs. hot engine), and (3) briefly why you need that detail (what competing cause it rules in or out). Required when confidence < 80 and forceShowOptions is false. Empty when confirmed or forceShowOptions is true.",
+    },
+    optionalPhotoTip: {
+      type: Type.STRING,
+      description:
+        "Short optional photo idea if genuinely helpful (no 'Optional:' prefix; for fluid tanks suggest side lighting instead of front flash). Empty otherwise.",
+    },
+    hasSuggestedTest: {
+      type: Type.BOOLEAN,
+      description:
+        "True when the next diagnostic step includes a hands-on check a driver might not know how to do (e.g., 'Check for Spark', 'Listen for Fuel Pump Prime', 'Check Ignition Fuse & Relay', 'Test Battery Resting Voltage'). False if no specific procedure/check is being suggested or if the diagnosis is already confirmed (unless the user asked how to perform a pending test).",
+    },
+    suggestedTest: {
+      type: Type.OBJECT,
+      description:
+        "Metadata for an on-demand diagnostic test guide button ('How to Do This'). Populate when hasSuggestedTest is true; leave title/reason empty and quickResults empty when false.",
+      properties: {
+        title: {
+          type: Type.STRING,
+          description: "Short action-oriented test name (e.g., 'Check for Spark', 'Test Fuel Pump Prime').",
+        },
+        reason: {
+          type: Type.STRING,
+          description: "1 clear sentence explaining what this test helps rule in or out.",
+        },
+        quickResults: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description:
+            "2-4 concise tap-to-send test outcomes (e.g., 'Strong blue spark', 'Weak/orange spark', 'No spark at all', 'Could not tell').",
+        },
+      },
+      required: ["title", "reason", "quickResults"],
+    },
+    missingInfoRequest: {
+      type: Type.STRING,
+      description:
+        "Leave empty string; server populates this automatically for backward compatibility.",
+    },
+    severity: { type: Type.STRING, enum: ["LOW", "MEDIUM", "DO_NOT_DRIVE"] },
+    cautionText: {
+      type: Type.STRING,
+      description: "Short driving caution when severity is MEDIUM; empty otherwise.",
+    },
+    safetyWarningText: {
+      type: Type.STRING,
+      description: "Urgent 1-sentence warning ONLY when severity is DO_NOT_DRIVE; empty otherwise.",
+    },
+    recommendedChoice: { type: Type.STRING, enum: ["DIY", "MECHANIC"] },
+    diyOption: {
+      type: Type.OBJECT,
+      properties: {
+        difficultyTag: { type: Type.STRING },
+        workSummary: {
+          type: Type.STRING,
+          description:
+            "Steps/summary for ONLY primaryDiagnosis. Do NOT bundle backup repairs or write 'do X or replace Y'.",
+        },
+        toolsRequired: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: "Clean, correctly spelled tool names needed for ONLY primaryDiagnosis.",
+        },
+      },
+      required: ["difficultyTag", "workSummary", "toolsRequired"],
+    },
+    mechanicOption: {
+      type: Type.OBJECT,
+      properties: {
+        difficultyTag: { type: Type.STRING },
+        workSummary: {
+          type: Type.STRING,
+          description:
+            "Shop inspection/repair summary for ONLY primaryDiagnosis. Do NOT bundle unrelated backup repairs.",
+        },
+        shopEquipmentOrParts: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+        },
+      },
+      required: ["difficultyTag", "workSummary", "shopEquipmentOrParts"],
+    },
+  },
+  required: [
+    "engineLayoutReasoning",
+    "fluidObservationReasoning",
+    "bestGuessReasoning",
+    "diagnosticPhase",
+    "confirmedFactsUpdate",
+    "ruledOutCauses",
+    "visualSummary",
+    "fluidLevelStatus",
+    "batteryCheckStatus",
+    "requiresBasicCheck",
+    "basicChecksStatus",
+    "isPartLocationHelp",
+    "forceShowOptions",
+    "isSingleSpecificComponent",
+    "isObviousSingleFault",
+    "isMajorOrSafetyCritical",
+    "isConfirmedPhysicalHazard",
+    "confidence",
+    "hasTargetBox",
+    "targetPartName",
+    "box",
+    "primaryDiagnosis",
+    "possibleProblems",
+    "directAnswer",
+    "whatsGoingOn",
+    "whatsNeeded",
+    "optionalPhotoTip",
+    "hasSuggestedTest",
+    "suggestedTest",
+    "missingInfoRequest",
+    "severity",
+    "cautionText",
+    "safetyWarningText",
+    "recommendedChoice",
+    "diyOption",
+    "mechanicOption",
+  ],
+};
 
-Always inspect the raw evidence FIRST (any attached photo pixels, vehicle info, full conversation history, and latest user message), THEN audit the draft against this checklist:
+function buildDiagnosePrompt({
+  variant = "primary",
+  carInfo,
+  userTurnCount,
+  imageContextLabel,
+  priorFluidHint,
+  priorBatteryHint,
+  priorWasSafetyLocked,
+  investigationStateText,
+  priorHistoryText,
+  message,
+}) {
+  const personaHeader =
+    variant === "second_opinion"
+      ? `You are an independent second-opinion master automotive diagnostician. Solve this strictly from scratch using ONLY the raw vehicle info, conversation history, latest message, and attached pixels — challenge obvious assumptions, watch carefully for photo glare or misread COLD/HOT lines, look for overlooked alternative culprits or missed safety hazards, and keep confidence conservative if key proof is missing.`
+      : `You are a sharp, decisive, honest automotive master technician helping a non-technical driver figure out what's wrong with their car.`;
+
+  return `${personaHeader}
+VEHICLE: ${carInfo}
+TURN NUMBER: ${userTurnCount}
+IMAGE STATUS: ${imageContextLabel}
+PREVIOUS ESTIMATE HINTS (soft hints only — trust the user's latest reply or a fresh photo over these): fluid=${priorFluidHint}, battery=${priorBatteryHint}
+PREVIOUS PERMANENT SAFETY LOCK: ${priorWasSafetyLocked ? "TRUE (DO_NOT_DRIVE — DO NOT DOWNGRADE)" : "FALSE"}
+
+INVESTIGATION STATE SO FAR:
+${investigationStateText}
+
+CONVERSATION SO FAR:
+${priorHistoryText}
+
+LATEST USER MESSAGE: ${message}
+
+Think like a seasoned mechanic — read the whole thread carefully and follow these principles:
+
+- LISTEN, ANSWER DIRECTLY, NEVER RE-ASK ANSWERED QUESTIONS:
+  - Read prior turns AND the investigation state before choosing follow-up questions. Never ask about symptoms, timing, leaks, or temperature context already confirmed or previously asked.
+  - Respect user corrections immediately (e.g., if they say the tank was checked cold and is above MIN, accept it, update fluidLevelStatus, and add the eliminated cause to ruledOutCauses).
+  - If the user asks a question ("which one is it?", "why 3 things?", "is it bad?"), answer directly in directAnswer (1–3 crisp sentences) BEFORE anything else.
+
+- HANDLING TEST RESULTS & "I DON'T KNOW HOW":
+  - If LATEST USER MESSAGE starts with "Test result (": immediately save that finding in confirmedFactsUpdate, put eliminated causes in ruledOutCauses, update confidence & diagnosticPhase, and move to the next logical check or diagnosis. Do NOT re-suggest the exact test that was just completed.
+  - If LATEST USER MESSAGE starts with "Couldn't complete test (": acknowledge it empathetically in directAnswer, skip repeating that exact test, and offer an easier alternative check, clarifying question, or realistic next step.
+  - If the user asks how to perform a suggested/pending test (e.g., "I don't know how to do this", "how do I check for spark?", "show me how"): keep hasSuggestedTest = true with that test's exact title, reason, and 2–4 quickResults, and briefly confirm in directAnswer that you're opening the step-by-step guide with YouTube tutorials. (The server controls opening the guide automatically.)
+
+- COMMIT TO ONE STRONG BEST GUESS (NO HEDGING, NO "X OR Y" TITLES):
+  - Drivers hate getting told 3 different parts at 85% confidence. Use bestGuessReasoning to weigh the top 2–3 plausible causes against the vehicle, symptoms, and checks — then PICK THE SINGLE MOST LIKELY CULPRIT as your strong educated guess.
+  - Put ONLY that one culprit in primaryDiagnosis (never use "or", "and/or", or "/" to combine two causes). During very early GATHERING_SYMPTOMS when the symptom is too vague to pick one culprit responsibly, leave primaryDiagnosis empty and ask targeted narrowing questions.
+  - Write diyOption and mechanicOption strictly for that ONE primaryDiagnosis (never bundle "bleed air or replace pump or replace belt" into the same card).
+  - Put 1–3 lower-likelihood backup suspects ONLY in possibleProblems so they stay clearly separate from your main bet.
+  - If the user pushes back asking why multiple things were mentioned, own your #1 strongest bet firmly in directAnswer, explain briefly why it's the top suspect, and frame the rest strictly as backup possibilities to check only if the #1 guess turns out fine.
+
+- TRACK INVESTIGATION PHASE, DESCRIPTIVE QUESTIONS & SUGGESTED TEST:
+  - Set diagnosticPhase accurately: GATHERING_SYMPTOMS (collecting core clues), NARROWING_HYPOTHESES (comparing top suspects), VERIFYING_LEAD_CAUSE (one decisive check left), CONFIRMED (confidence >= 80 with evidence), INCONCLUSIVE_INSPECT_SHOP (remote checks exhausted — recommend in-person shop inspection), PART_LOCATION (helping locate a component), or SAFETY_STOP (confirmed DO_NOT_DRIVE hazard).
+  - Populate confirmedFactsUpdate with 0–3 concise newly verified facts from this turn, and ruledOutCauses with any eliminated culprits.
+  - Score confidence (0–100) honestly based on how strongly you back your #1 guess right now.
+  - When confidence < 80 and forceShowOptions is false:
+    - whatsGoingOn: 1–2 short plain-English sentences.
+    - whatsNeeded: 1–3 **descriptive, self-contained plain-English questions** (1–2 full sentences each — NEVER terse stubs like "Any spark?" or "Check fuel?"). Every question MUST clearly explain: (1) specifically what to check, look, or listen for (no unexplained jargon), (2) when/where to observe it (e.g., key turned to ON before cranking vs. while cranking, cold vs. warmed up), and (3) briefly why you need that detail (what competing cause it separates). Example: "When you turn the key to ON just before cranking (with the radio and fan off), do you hear a faint 2-second humming sound from near the back seat/fuel tank, or is it completely silent? That helps tell me whether the fuel pump is priming or if we should look at the fuel pump relay/ignition side first."
+    - optionalPhotoTip: At most 1 short optional photo tip if helpful (for fluid tanks, suggest shining a flashlight from the side rather than front flash). Empty if not needed.
+    - hasSuggestedTest & suggestedTest: Whenever one of your next checks requires a simple hands-on procedure a beginner might not know how to do (e.g., "Check for Spark", "Listen for Fuel Pump Prime", "Check Ignition Fuse & Relay", "Test Battery Voltage"), set hasSuggestedTest = true and fill in suggestedTest.title (short clear name), suggestedTest.reason (1 sentence explaining what it rules in/out), and suggestedTest.quickResults (2–4 tap-to-send outcome labels like "Strong blue spark", "Weak/orange spark", "No spark at all", "Could not tell"). Only suggest a safe, practical non-destructive check — leave hasSuggestedTest = false for pure verbal questions ("When did it start?") or active fire/fuel-leak emergencies.
+  - If the user asks where a part/cap/reservoir is located, set isPartLocationHelp = true, diagnosticPhase = "PART_LOCATION" (confidence under 80).
+  - If the user wants a mechanic, feels unsafe, lacks tools/time, or asks for options now, set forceShowOptions = true and recommendedChoice = "MECHANIC".
+
+- CLEAN, SPECIFIC VISION READING:
+  - For fluid reservoirs, fill out fluidObservationReasoning FIRST: list COLD vs. HOT marks separately, the user's temperature context, any flash washout/glare, and where the dark liquid surface sits relative to the matching marks. Mark "LOW" only when clearly below the matching MIN line; pick "UNCLEAR" if glare or clustered markings make it uncertain.
+  - For battery terminals, verify flush seating on the post vs. lifted/loose/corroded; don't guess positive vs. negative without visual proof.
+  - If NO current photo is attached this turn, leave visualSummary empty, hasTargetBox = false, targetPartName empty, and box all zeros.
+  - If a current photo IS attached: write one concrete factual sentence in visualSummary (e.g., actual line/part state — never filler like "showing fluid levels"). Only set hasTargetBox = true when the pictured part IS primaryDiagnosis or the specific part the user needs to inspect — do NOT box a fluid reservoir when diagnosing a separate component like a pump.
+
+- SAFETY:
+  - Set severity = "DO_NOT_DRIVE", diagnosticPhase = "SAFETY_STOP", and isConfirmedPhysicalHazard = true ONLY for genuine hazards: oil pressure warning / bone-dry dipstick, brake failure or brake fluid leak, steering/wheel detachment failure, boiling overheating / temp gauge in red, flashing check engine light, fuel leak, fire/smoke, arcing/melting/swollen battery, deployed airbag, or jack collapse.
+  - If PREVIOUS PERMANENT SAFETY LOCK is TRUE, keep DO_NOT_DRIVE, SAFETY_STOP, and isConfirmedPhysicalHazard = true.
+  - For non-catastrophic issues like a noisy pump, trapped air, loose clamp, or suspected charging fault with no acute hazard, use severity = "MEDIUM", isConfirmedPhysicalHazard = false, empty safetyWarningText, and a short caution in cautionText.`;
+}
+
+function normalizeDiagnoseDraft(raw, { hasCurrentImage, hasPreviousImage }) {
+  const boxResult = sanitizeBoundingBox(raw.box, hasCurrentImage, Boolean(raw.hasTargetBox));
+  const visualSummary = hasCurrentImage ? stripStatusTags(raw.visualSummary) : "";
+
+  const fluidLevelStatus = VALID_FLUID_LEVEL_STATUSES.has(raw.fluidLevelStatus)
+    ? raw.fluidLevelStatus
+    : "NOT_APPLICABLE";
+
+  const batteryCheckStatus = VALID_BATTERY_CHECK_STATUSES.has(raw.batteryCheckStatus)
+    ? raw.batteryCheckStatus
+    : "NOT_APPLICABLE";
+
+  const suggestedTest = raw.hasSuggestedTest
+    ? sanitizeSuggestedTest(raw.suggestedTest)
+    : null;
+
+  const data = {
+    engineLayoutReasoning: String(raw.engineLayoutReasoning || "").trim(),
+    fluidObservationReasoning: String(raw.fluidObservationReasoning || "").trim(),
+    diagnosticPhase: normalizeDiagnosticPhase(raw.diagnosticPhase),
+    confirmedFactsUpdate: dedupeStringArray(raw.confirmedFactsUpdate, 3),
+    ruledOutCauses: dedupeStringArray(raw.ruledOutCauses, 3),
+    visualSummary,
+    usedReferencePhoto: hasPreviousImage,
+    fluidLevelStatus,
+    batteryCheckStatus,
+    requiresBasicCheck: Boolean(raw.requiresBasicCheck),
+    basicChecksStatus: VALID_BASIC_CHECK_STATUSES.has(raw.basicChecksStatus)
+      ? raw.basicChecksStatus
+      : "NOT_APPLICABLE",
+    isPartLocationHelp: Boolean(raw.isPartLocationHelp) && !Boolean(raw.forceShowOptions),
+    forceShowOptions: Boolean(raw.forceShowOptions),
+    isSingleSpecificComponent: Boolean(raw.isSingleSpecificComponent),
+    isObviousSingleFault: Boolean(raw.isObviousSingleFault),
+    isMajorOrSafetyCritical: Boolean(raw.isMajorOrSafetyCritical),
+    confidence: clampConfidence(raw.confidence),
+    hasTargetBox: boxResult.hasTargetBox,
+    targetPartName: boxResult.hasTargetBox ? String(raw.targetPartName || "").trim() : "",
+    box: boxResult.box,
+    possibleProblems: dedupeStringArray(raw.possibleProblems, 3),
+    directAnswer: String(raw.directAnswer || "").trim(),
+    whatsGoingOn: String(raw.whatsGoingOn || "").trim(),
+    whatsNeeded: dedupeStringArray(raw.whatsNeeded, 3),
+    optionalPhotoTip: String(raw.optionalPhotoTip || "")
+      .replace(/^optional(?:\s+photo)?\s*[:\-]\s*/i, "")
+      .trim(),
+    suggestedTest,
+    missingInfoRequest: String(raw.missingInfoRequest || "").trim(),
+    primaryDiagnosis: String(raw.primaryDiagnosis || "").trim(),
+    severity: VALID_SEVERITIES.has(raw.severity) ? raw.severity : "LOW",
+    safetyLockActive: false,
+    cautionText: String(raw.cautionText || "").trim(),
+    safetyWarningText: String(raw.safetyWarningText || "").trim(),
+    recommendedChoice: VALID_CHOICES.has(raw.recommendedChoice)
+      ? raw.recommendedChoice
+      : "MECHANIC",
+    diyOption: sanitizeOptionSummary(raw.diyOption, "toolsRequired"),
+    mechanicOption: sanitizeOptionSummary(raw.mechanicOption, "shopEquipmentOrParts"),
+    loopBreakerTriggered: false,
+    diagnosticStatus: "CLARIFYING",
+    investigationStateJson: "",
+  };
+
+  return {
+    data,
+    confirmedPhysicalHazard: Boolean(raw.isConfirmedPhysicalHazard),
+  };
+}
+
+async function runDiagnosisDraft({
+  model,
+  thinkingLevel,
+  imageParts,
+  prompt,
+  hasCurrentImage,
+  hasPreviousImage,
+  maxRetries = 2,
+}) {
+  const response = await generateWithRetry(
+    {
+      model,
+      contents: [{ role: "user", parts: [...imageParts, { text: prompt }] }],
+      config: {
+        responseMimeType: "application/json",
+        ...buildThinkingConfig(thinkingLevel),
+        responseSchema: DIAGNOSE_RESPONSE_SCHEMA,
+      },
+    },
+    maxRetries
+  );
+  const raw = parseAiJson(response);
+  return normalizeDiagnoseDraft(raw, { hasCurrentImage, hasPreviousImage });
+}
+
+function formatDraftForJudge(draft, confirmedPhysicalHazard) {
+  return {
+    diagnosticPhase: draft.diagnosticPhase,
+    confirmedFactsUpdate: draft.confirmedFactsUpdate,
+    ruledOutCauses: draft.ruledOutCauses,
+    visualSummary: draft.visualSummary,
+    fluidLevelStatus: draft.fluidLevelStatus,
+    batteryCheckStatus: draft.batteryCheckStatus,
+    basicChecksStatus: draft.basicChecksStatus,
+    isPartLocationHelp: draft.isPartLocationHelp,
+    forceShowOptions: draft.forceShowOptions,
+    confidence: draft.confidence,
+    hasTargetBox: draft.hasTargetBox,
+    targetPartName: draft.targetPartName,
+    box: draft.box,
+    primaryDiagnosis: draft.primaryDiagnosis,
+    possibleProblems: draft.possibleProblems,
+    directAnswer: draft.directAnswer,
+    whatsGoingOn: draft.whatsGoingOn,
+    whatsNeeded: draft.whatsNeeded,
+    optionalPhotoTip: draft.optionalPhotoTip,
+    suggestedTest: draft.suggestedTest,
+    severity: draft.severity,
+    isConfirmedPhysicalHazard: confirmedPhysicalHazard,
+    cautionText: draft.cautionText,
+    safetyWarningText: draft.safetyWarningText,
+    recommendedChoice: draft.recommendedChoice,
+    diyOption: draft.diyOption,
+    mechanicOption: draft.mechanicOption,
+  };
+}
+
+function buildDisagreementSummary(draftA, hazardA, draftB, hazardB) {
+  const diffs = [];
+  if (
+    normalizeComparableText(draftA.primaryDiagnosis) !==
+    normalizeComparableText(draftB.primaryDiagnosis)
+  ) {
+    diffs.push(`primaryDiagnosis ("${draftA.primaryDiagnosis}" vs "${draftB.primaryDiagnosis}")`);
+  }
+  if (draftA.diagnosticPhase !== draftB.diagnosticPhase) {
+    diffs.push(`diagnosticPhase (${draftA.diagnosticPhase || "unset"} vs ${draftB.diagnosticPhase || "unset"})`);
+  }
+  if (draftA.severity !== draftB.severity) {
+    diffs.push(`severity (${draftA.severity} vs ${draftB.severity})`);
+  }
+  if (hazardA !== hazardB) {
+    diffs.push(`isConfirmedPhysicalHazard (${hazardA} vs ${hazardB})`);
+  }
+  if (draftA.fluidLevelStatus !== draftB.fluidLevelStatus) {
+    diffs.push(`fluidLevelStatus (${draftA.fluidLevelStatus} vs ${draftB.fluidLevelStatus})`);
+  }
+  if (draftA.batteryCheckStatus !== draftB.batteryCheckStatus) {
+    diffs.push(`batteryCheckStatus (${draftA.batteryCheckStatus} vs ${draftB.batteryCheckStatus})`);
+  }
+  if (draftA.basicChecksStatus !== draftB.basicChecksStatus) {
+    diffs.push(`basicChecksStatus (${draftA.basicChecksStatus} vs ${draftB.basicChecksStatus})`);
+  }
+  if (draftA.recommendedChoice !== draftB.recommendedChoice) {
+    diffs.push(`recommendedChoice (${draftA.recommendedChoice} vs ${draftB.recommendedChoice})`);
+  }
+  if (draftA.isPartLocationHelp !== draftB.isPartLocationHelp) {
+    diffs.push(`isPartLocationHelp (${draftA.isPartLocationHelp} vs ${draftB.isPartLocationHelp})`);
+  }
+  if (draftA.forceShowOptions !== draftB.forceShowOptions) {
+    diffs.push(`forceShowOptions (${draftA.forceShowOptions} vs ${draftB.forceShowOptions})`);
+  }
+  if (draftA.hasTargetBox !== draftB.hasTargetBox) {
+    diffs.push(`hasTargetBox (${draftA.hasTargetBox} vs ${draftB.hasTargetBox})`);
+  }
+  if (
+    normalizeComparableText(draftA.suggestedTest?.title || "") !==
+    normalizeComparableText(draftB.suggestedTest?.title || "")
+  ) {
+    diffs.push(
+      `suggestedTest ("${draftA.suggestedTest?.title || "none"}" vs "${draftB.suggestedTest?.title || "none"}")`
+    );
+  }
+  if (Math.abs(draftA.confidence - draftB.confidence) >= 15) {
+    diffs.push(`confidence (${draftA.confidence} vs ${draftB.confidence})`);
+  }
+  return diffs;
+}
+
+function applyConservativeSafetyFallback(draftA, draftB) {
+  // If Pass 3 Judge couldn't run, don't silently swallow a genuine DO_NOT_DRIVE hazard caught by Draft B.
+  if (
+    !draftA.confirmedPhysicalHazard &&
+    draftB.data.severity === "DO_NOT_DRIVE" &&
+    draftB.confirmedPhysicalHazard
+  ) {
+    draftA.data.severity = "DO_NOT_DRIVE";
+    draftA.data.diagnosticPhase = "SAFETY_STOP";
+    draftA.confirmedPhysicalHazard = true;
+    draftA.data.safetyWarningText =
+      draftB.data.safetyWarningText || DEFAULT_DO_NOT_DRIVE_WARNING;
+    draftA.data.cautionText = "";
+    draftA.data.recommendedChoice = "MECHANIC";
+    console.warn("[TripleCheck] Judge unavailable — conservatively promoted Draft B DO_NOT_DRIVE hazard.");
+  }
+}
+
+const VERIFIER_SYSTEM_INSTRUCTION = `You are a strict Senior Automotive QA Judge reviewing junior mechanic AI draft(s) BEFORE a driver sees the answer.
+Your job is to FIND real flaws and resolve contradictions — do NOT rubber-stamp any draft.
+
+Always inspect the raw evidence FIRST (any attached photo pixels, vehicle info, full conversation history, investigation state, and latest user message), THEN audit the draft(s) against this checklist:
 1. PHOTO & FLUID ACCURACY: If a fluid tank is pictured, re-read COLD vs HOT labels, user temperature context (cold vs hot), glare/flash washout, and the dark liquid surface line yourself. Catch false "LOW" calls, filler captions (like "showing fluid levels"), or wrong labels.
-2. TARGET BOX MATCH: Only allow hasTargetBox = true when a CURRENT photo is attached AND the pictured part actually IS primaryDiagnosis (or the exact inspection target). Turn hasTargetBox = false if the draft boxed a reservoir while blaming a separate part like a pump.
-3. SINGLE BEST GUESS (NO HEDGING): primaryDiagnosis must name EXACTLY ONE culprit — never "or", "and/or", or "/". Both diyOption and mechanicOption summaries must cover ONLY that one culprit (no "bleed air or replace pump or belt" bundling). Runner-up causes belong ONLY in possibleProblems.
-4. LISTEN & DO NOT RE-ASK: Catch ignored user corrections, missed answers to the user's question (must be answered plainly first in directAnswer), or follow-up questions already answered earlier in the thread.
-5. ACCURACY, SPELLING & SAFETY: Fix typos (e.g., "Srench set" -> "Wrench set"), mismatched tools, fabricated exact OEM part numbers/torque specs/capacities, and over- or under-stated severity. Reserve DO_NOT_DRIVE + isConfirmedPhysicalHazard = true strictly for genuine acute hazards.
+2. TARGET BOX MATCH: Only allow hasTargetBox = true when a CURRENT photo is attached AND the pictured part actually IS primaryDiagnosis (or the exact inspection target). Turn hasTargetBox = false if a draft boxed a reservoir while blaming a separate part like a pump.
+3. SINGLE BEST GUESS (NO HEDGING): primaryDiagnosis must name EXACTLY ONE culprit — never "or", "and/or", or "/" (or empty during early GATHERING_SYMPTOMS). Both diyOption and mechanicOption summaries must cover ONLY that one culprit (no "bleed air or replace pump or belt" bundling). Runner-up causes belong ONLY in possibleProblems.
+4. LISTEN, DESCRIPTIVE QUESTIONS & NO RE-ASKING: Catch ignored user corrections, missed answers to the user's question (must be answered plainly first in directAnswer), or follow-up questions already answered/asked earlier in the thread or investigation state. Verify diagnosticPhase matches the evidence (do not mark CONFIRMED under 80% confidence). Ensure every item in whatsNeeded is a DESCRIPTIVE, self-contained plain-English question explaining WHAT to check/look/listen for, WHEN/WHERE to notice it, and WHY it matters (rewrite terse stubs like "Check spark?" or "Any leaks?").
+5. SUGGESTED TEST CHECK: If the next step asks the user to run a hands-on check a beginner might not know (like testing spark, listening for fuel pump prime, checking a fuse/relay), ensure suggestedTest is populated cleanly with a short title, 1-sentence reason, and 2-4 crisp quickResults. Clear suggestedTest (suggestedTestEnabled = false) if it repeats a test the user just completed/skipped, if no hands-on procedure is needed, or during active fire/fuel-leak emergencies.
+6. ACCURACY, SPELLING & SAFETY: Fix typos (e.g., "Srench set" -> "Wrench set"), mismatched tools, fabricated exact OEM part numbers/torque specs/capacities, and over- or under-stated severity. Reserve DO_NOT_DRIVE + isConfirmedPhysicalHazard = true + SAFETY_STOP strictly for genuine acute hazards.
 
-EFFICIENCY RULE:
-- If EVERY check passes with zero real defects, return approved = true, issuesFound = [], and null for every patch field.
-- If ANY check fails, return approved = false, list each concise defect in issuesFound, and provide corrected values ONLY for the fields that actually need changing (leave already-correct fields null). Use "" or [] ONLY when explicitly clearing a field.`;
+PATCH RULES (CRITICAL):
+- Your patch fields apply ON TOP of DRAFT A only.
+- When DRAFT B is provided, compare every disagreement against raw evidence — AND still hunt for blind spots BOTH drafts may share.
+- If DRAFT A is already accurate on every check (even if DRAFT B disagrees and you side with A), return approved = true, issuesFound = [], and null for every patch field.
+- If ANY field in DRAFT A needs changing (including adopting a better value or bounding box from DRAFT B), return approved = false, list concise reasons in issuesFound, and provide the corrected values ONLY for the fields that need changing (include all 4 boxYmin/boxXmin/boxYmax/boxXmax when changing/adding a bounding box). Leave already-correct DRAFT A fields null. Use "" or [] ONLY when explicitly clearing a field.`;
 
 const VERIFIER_RESPONSE_SCHEMA = {
   type: Type.OBJECT,
@@ -858,34 +1702,52 @@ const VERIFIER_RESPONSE_SCHEMA = {
     independentCheck: {
       type: Type.STRING,
       description:
-        "1-2 brief sentences verifying the raw evidence (photo line/part + user facts) independently before judging the draft.",
+        "1-2 brief sentences verifying the raw evidence (photo line/part + user facts) independently before judging the draft(s).",
     },
     approved: {
       type: Type.BOOLEAN,
-      description: "True ONLY if zero real defects were found. False if any field needs fixing.",
+      description: "True ONLY if DRAFT A has zero real defects. False if any field needs fixing.",
     },
     issuesFound: {
       type: Type.ARRAY,
       items: { type: Type.STRING },
-      description: "Concise list of defects caught. Empty array when approved is true.",
+      description: "Concise list of defects caught or disagreements resolved. Empty array when approved is true.",
+    },
+    diagnosticPhase: {
+      type: Type.STRING,
+      nullable: true,
+      description:
+        "One of GATHERING_SYMPTOMS, NARROWING_HYPOTHESES, VERIFYING_LEAD_CAUSE, CONFIRMED, INCONCLUSIVE_INSPECT_SHOP, PART_LOCATION, SAFETY_STOP — or null to keep DRAFT A.",
+    },
+    confirmedFactsUpdate: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      nullable: true,
+    },
+    ruledOutCauses: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      nullable: true,
     },
     visualSummary: { type: Type.STRING, nullable: true },
     fluidLevelStatus: {
       type: Type.STRING,
       nullable: true,
-      description: "One of LOW, NORMAL, HIGH, UNCLEAR, NOT_APPLICABLE — or null to keep draft.",
+      description: "One of LOW, NORMAL, HIGH, UNCLEAR, NOT_APPLICABLE — or null to keep DRAFT A.",
     },
     batteryCheckStatus: {
       type: Type.STRING,
       nullable: true,
       description:
-        "One of CLAMP_OFF_OR_LOOSE, CORRODED, OK_SEATED, UNCLEAR, NOT_APPLICABLE — or null to keep draft.",
+        "One of CLAMP_OFF_OR_LOOSE, CORRODED, OK_SEATED, UNCLEAR, NOT_APPLICABLE — or null to keep DRAFT A.",
     },
     basicChecksStatus: {
       type: Type.STRING,
       nullable: true,
-      description: "One of NEEDED, COMPLETED, NOT_APPLICABLE — or null to keep draft.",
+      description: "One of NEEDED, COMPLETED, NOT_APPLICABLE — or null to keep DRAFT A.",
     },
+    isPartLocationHelp: { type: Type.BOOLEAN, nullable: true },
+    forceShowOptions: { type: Type.BOOLEAN, nullable: true },
     confidence: { type: Type.INTEGER, nullable: true },
     hasTargetBox: { type: Type.BOOLEAN, nullable: true },
     targetPartName: { type: Type.STRING, nullable: true },
@@ -907,10 +1769,18 @@ const VERIFIER_RESPONSE_SCHEMA = {
       nullable: true,
     },
     optionalPhotoTip: { type: Type.STRING, nullable: true },
+    suggestedTestEnabled: { type: Type.BOOLEAN, nullable: true },
+    suggestedTestTitle: { type: Type.STRING, nullable: true },
+    suggestedTestReason: { type: Type.STRING, nullable: true },
+    suggestedTestQuickResults: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      nullable: true,
+    },
     severity: {
       type: Type.STRING,
       nullable: true,
-      description: "One of LOW, MEDIUM, DO_NOT_DRIVE — or null to keep draft.",
+      description: "One of LOW, MEDIUM, DO_NOT_DRIVE — or null to keep DRAFT A.",
     },
     isConfirmedPhysicalHazard: { type: Type.BOOLEAN, nullable: true },
     cautionText: { type: Type.STRING, nullable: true },
@@ -918,7 +1788,7 @@ const VERIFIER_RESPONSE_SCHEMA = {
     recommendedChoice: {
       type: Type.STRING,
       nullable: true,
-      description: "One of DIY, MECHANIC — or null to keep draft.",
+      description: "One of DIY, MECHANIC — or null to keep DRAFT A.",
     },
     diyDifficultyTag: { type: Type.STRING, nullable: true },
     diyWorkSummary: { type: Type.STRING, nullable: true },
@@ -938,7 +1808,13 @@ const VERIFIER_RESPONSE_SCHEMA = {
   required: ["independentCheck", "approved", "issuesFound"],
 };
 
-function shouldRunVerifier({ draft, message, hasCurrentImage, hasPreviousImage }) {
+function shouldRunVerifier({
+  draft,
+  message,
+  hasCurrentImage,
+  hasPreviousImage,
+  askedForTestHowTo,
+}) {
   if (!ENABLE_VERIFIER) return { run: false, reason: "disabled" };
   if (VERIFIER_MODE === "always") return { run: true, reason: "always_mode" };
 
@@ -946,8 +1822,12 @@ function shouldRunVerifier({ draft, message, hasCurrentImage, hasPreviousImage }
   if (hasPreviousImage) return { run: true, reason: "reference_photo" };
   if (draft.confidence >= 80) return { run: true, reason: "confirmed_diagnosis" };
   if (draft.forceShowOptions) return { run: true, reason: "forced_options" };
+  if (draft.diagnosticPhase === "INCONCLUSIVE_INSPECT_SHOP") {
+    return { run: true, reason: "inconclusive_wrapup" };
+  }
   if (draft.severity === "DO_NOT_DRIVE") return { run: true, reason: "safety_critical" };
-  if (/\b(?:or|and\/or)\b|\//i.test(draft.primaryDiagnosis)) {
+  if (askedForTestHowTo) return { run: true, reason: "test_howto_request" };
+  if (/\b(?:or|and\/or)\b|\s\/\s/i.test(draft.primaryDiagnosis)) {
     return { run: true, reason: "multi_cause_title" };
   }
   if (String(message || "").includes("?") && !draft.directAnswer) {
@@ -959,8 +1839,16 @@ function shouldRunVerifier({ draft, message, hasCurrentImage, hasPreviousImage }
 function applyVerifierPatch(draft, draftHazardFlag, patch, { hasCurrentImage }) {
   const next = {
     ...draft,
+    confirmedFactsUpdate: [...draft.confirmedFactsUpdate],
+    ruledOutCauses: [...draft.ruledOutCauses],
     possibleProblems: [...draft.possibleProblems],
     whatsNeeded: [...draft.whatsNeeded],
+    suggestedTest: draft.suggestedTest
+      ? {
+          ...draft.suggestedTest,
+          quickResults: [...draft.suggestedTest.quickResults],
+        }
+      : null,
     box: { ...draft.box },
     diyOption: {
       ...draft.diyOption,
@@ -975,7 +1863,13 @@ function applyVerifierPatch(draft, draftHazardFlag, patch, { hasCurrentImage }) 
   const issuesFound = toStringArray(patch?.issuesFound);
 
   if (!patch || (patch.approved === true && issuesFound.length === 0)) {
-    return { data: next, confirmedPhysicalHazard, fixed: false, issuesFound: [] };
+    return {
+      data: next,
+      confirmedPhysicalHazard,
+      fixed: false,
+      changedFields: [],
+      issuesFound: [],
+    };
   }
 
   const changedFields = [];
@@ -996,8 +1890,7 @@ function applyVerifierPatch(draft, draftHazardFlag, patch, { hasCurrentImage }) 
   };
   const applyStringArray = (key, val, maxLen = null) => {
     if (Array.isArray(val)) {
-      const arr = toStringArray(val);
-      next[key] = maxLen ? arr.slice(0, maxLen) : arr;
+      next[key] = dedupeStringArray(val, maxLen);
       changedFields.push(key);
     }
   };
@@ -1007,11 +1900,27 @@ function applyVerifierPatch(draft, draftHazardFlag, patch, { hasCurrentImage }) 
     changedFields.push("visualSummary");
   }
 
+  applyEnum("diagnosticPhase", patch.diagnosticPhase, VALID_DIAGNOSTIC_PHASES);
+  applyStringArray("confirmedFactsUpdate", patch.confirmedFactsUpdate, 3);
+  applyStringArray("ruledOutCauses", patch.ruledOutCauses, 3);
+
   applyEnum("fluidLevelStatus", patch.fluidLevelStatus, VALID_FLUID_LEVEL_STATUSES);
   applyEnum("batteryCheckStatus", patch.batteryCheckStatus, VALID_BATTERY_CHECK_STATUSES);
   applyEnum("basicChecksStatus", patch.basicChecksStatus, VALID_BASIC_CHECK_STATUSES);
   applyEnum("severity", patch.severity, VALID_SEVERITIES);
   applyEnum("recommendedChoice", patch.recommendedChoice, VALID_CHOICES);
+
+  if (typeof patch.forceShowOptions === "boolean") {
+    next.forceShowOptions = patch.forceShowOptions;
+    changedFields.push("forceShowOptions");
+  }
+  if (typeof patch.isPartLocationHelp === "boolean") {
+    next.isPartLocationHelp = patch.isPartLocationHelp;
+    changedFields.push("isPartLocationHelp");
+  }
+  if (next.forceShowOptions) {
+    next.isPartLocationHelp = false;
+  }
 
   if (typeof patch.confidence === "number" && Number.isFinite(patch.confidence)) {
     next.confidence = clampConfidence(patch.confidence);
@@ -1023,7 +1932,7 @@ function applyVerifierPatch(draft, draftHazardFlag, patch, { hasCurrentImage }) 
   }
 
   applyString("primaryDiagnosis", patch.primaryDiagnosis);
-  applyStringArray("possibleProblems", patch.possibleProblems);
+  applyStringArray("possibleProblems", patch.possibleProblems, 3);
   applyString("directAnswer", patch.directAnswer);
   applyString("whatsGoingOn", patch.whatsGoingOn);
   applyStringArray("whatsNeeded", patch.whatsNeeded, 3);
@@ -1032,6 +1941,40 @@ function applyVerifierPatch(draft, draftHazardFlag, patch, { hasCurrentImage }) 
   );
   applyString("cautionText", patch.cautionText);
   applyString("safetyWarningText", patch.safetyWarningText);
+
+  const hasSuggestedTestFieldPatch =
+    typeof patch.suggestedTestTitle === "string" ||
+    typeof patch.suggestedTestReason === "string" ||
+    Array.isArray(patch.suggestedTestQuickResults);
+
+  if (patch.suggestedTestEnabled === false) {
+    next.suggestedTest = null;
+    changedFields.push("suggestedTest");
+  } else if (patch.suggestedTestEnabled === true || hasSuggestedTestFieldPatch) {
+    const mergedTitle =
+      typeof patch.suggestedTestTitle === "string"
+        ? patch.suggestedTestTitle
+        : next.suggestedTest?.title || "";
+    const mergedReason =
+      typeof patch.suggestedTestReason === "string"
+        ? patch.suggestedTestReason
+        : next.suggestedTest?.reason || "";
+    const mergedResults = Array.isArray(patch.suggestedTestQuickResults)
+      ? patch.suggestedTestQuickResults
+      : next.suggestedTest?.quickResults || [];
+    const updatedTest = sanitizeSuggestedTest({
+      title: mergedTitle,
+      reason: mergedReason,
+      quickResults: mergedResults,
+    });
+    if (updatedTest) {
+      next.suggestedTest = updatedTest;
+      changedFields.push("suggestedTest");
+    } else if (patch.suggestedTestEnabled === true) {
+      next.suggestedTest = null;
+      changedFields.push("suggestedTest");
+    }
+  }
 
   if (typeof patch.diyDifficultyTag === "string" && patch.diyDifficultyTag.trim()) {
     next.diyOption.difficultyTag = patch.diyDifficultyTag.trim();
@@ -1113,50 +2056,44 @@ async function runDiagnosisVerifier({
   hasCurrentImage,
   hasPreviousImage,
   carInfo,
+  investigationStateText,
   priorHistoryText,
   message,
   priorWasSafetyLocked,
   draft,
   draftConfirmedPhysicalHazard,
+  draftB = null,
+  draftBConfirmedPhysicalHazard = false,
+  disagreements = [],
 }) {
-  const draftToAudit = {
-    visualSummary: draft.visualSummary,
-    fluidLevelStatus: draft.fluidLevelStatus,
-    batteryCheckStatus: draft.batteryCheckStatus,
-    basicChecksStatus: draft.basicChecksStatus,
-    confidence: draft.confidence,
-    hasTargetBox: draft.hasTargetBox,
-    targetPartName: draft.targetPartName,
-    box: draft.box,
-    primaryDiagnosis: draft.primaryDiagnosis,
-    possibleProblems: draft.possibleProblems,
-    directAnswer: draft.directAnswer,
-    whatsGoingOn: draft.whatsGoingOn,
-    whatsNeeded: draft.whatsNeeded,
-    optionalPhotoTip: draft.optionalPhotoTip,
-    severity: draft.severity,
-    isConfirmedPhysicalHazard: draftConfirmedPhysicalHazard,
-    cautionText: draft.cautionText,
-    safetyWarningText: draft.safetyWarningText,
-    recommendedChoice: draft.recommendedChoice,
-    diyOption: draft.diyOption,
-    mechanicOption: draft.mechanicOption,
-  };
+  const draftAToAudit = formatDraftForJudge(draft, draftConfirmedPhysicalHazard);
+  const draftBSection = draftB
+    ? `
+DRAFT B (independent blind second opinion — compare strictly against raw evidence):
+${JSON.stringify(formatDraftForJudge(draftB, draftBConfirmedPhysicalHazard), null, 2)}
+
+DETECTED DISAGREEMENTS BETWEEN DRAFT A AND DRAFT B:
+${disagreements.length > 0 ? disagreements.map((d) => `- ${d}`).join("\n") : "- None on core fields (still audit for shared blind spots, filler text, typos, terse whatsNeeded stubs, or missed hazards!)."}`
+    : "";
 
   const verifierPrompt = `RAW CONTEXT:
 VEHICLE: ${carInfo}
 IMAGE STATUS: ${hasCurrentImage ? "CURRENT PHOTO ATTACHED (inspect raw pixels above yourself)" : hasPreviousImage ? "EARLIER REFERENCE PHOTO ATTACHED (do not allow bounding box or visualSummary)" : "NO PHOTO ATTACHED"}
-PREVIOUS PERMANENT SAFETY LOCK: ${priorWasSafetyLocked ? "TRUE (DO_NOT_DRIVE — MUST STAY DO_NOT_DRIVE)" : "FALSE"}
+PREVIOUS PERMANENT SAFETY LOCK: ${priorWasSafetyLocked ? "TRUE (DO_NOT_DRIVE — MUST STAY DO_NOT_DRIVE & SAFETY_STOP)" : "FALSE"}
+
+INVESTIGATION STATE SO FAR:
+${investigationStateText}
 
 CONVERSATION SO FAR:
 ${priorHistoryText}
 
 LATEST USER MESSAGE: ${message}
 
-DRAFT TO AUDIT (JSON from junior AI — verify strictly, fix only what is actually wrong):
-${JSON.stringify(draftToAudit, null, 2)}
+DRAFT A (primary draft — patch fields apply ON TOP of DRAFT A):
+${JSON.stringify(draftAToAudit, null, 2)}
+${draftBSection}
 
-Perform independentCheck first, then return approved=true (all patch fields null) or approved=false with ONLY the corrected patch fields.`;
+Perform independentCheck first, then return approved=true (all patch fields null) if DRAFT A has zero real defects, or approved=false with ONLY the corrected patch fields.`;
 
   const response = await generateWithRetry(
     {
@@ -1169,7 +2106,7 @@ Perform independentCheck first, then return approved=true (all patch fields null
         ...buildThinkingConfig(VERIFIER_THINKING_LEVEL),
       },
     },
-    1 // Keep verifier fast; gracefully fall back to draft on transient errors
+    1 // Keep Pass 3 fast; gracefully fall back on transient errors / 429
   );
 
   return parseAiJson(response);
@@ -1189,27 +2126,43 @@ app.get("/health", (_req, res) => {
     verifierMode: VERIFIER_MODE,
     draftThinkingLevel: DRAFT_THINKING_LEVEL,
     verifierThinkingLevel: VERIFIER_THINKING_LEVEL,
+    tripleCheckEnabled: ENABLE_VERIFIER && ENABLE_TRIPLE_CHECK,
+    secondDraftModel: SECOND_DRAFT_MODEL || GEMINI_MODEL,
+    secondDraftThinkingLevel: SECOND_DRAFT_THINKING_LEVEL,
+    judgeOnlyOnDisagreement: JUDGE_ONLY_ON_DISAGREEMENT,
+    tripleCheckBudgetMs: TRIPLE_CHECK_BUDGET_MS,
     apiKeyConfigured: Boolean(GEMINI_API_KEY),
-    apiVersion: "2.3",
+    apiVersion: "3.1",
     features: [
       "directAnswer",
       "diagnosticStatus",
+      "diagnosticPhase",
+      "investigationStateJson",
+      "pendingTestTracking",
+      "suggestedTestOnDemand",
+      "testGuideEndpoint",
+      "loopBreaker",
+      "unlockedDiyWithWarnings",
+      "descriptiveWhatsNeeded",
       "referencePhoto",
       "safetyLockSplit",
       "fluidObservationReasoning",
       "singleBestGuessCommitment",
       "conditionalAdversarialVerifier",
+      "tripleCheckParallelDrafts",
       "splitClarifyCard",
     ],
   });
 });
 
-// 1. MASTER-TECHNICIAN DIAGNOSIS: PASS 1 DRAFT -> CONDITIONAL PASS 2 VERIFIER/FIXER
+// 1. MASTER-TECHNICIAN DIAGNOSIS: BLIND DRAFT A + BLIND DRAFT B -> PASS 3 JUDGE
 app.post("/diagnose", handleImageUpload, async (req, res) => {
+  const routeStartMs = Date.now();
   const hasCurrentImage = Boolean(req.currentImage);
   const hasPreviousImage = Boolean(req.previousImage) && !hasCurrentImage;
   const usesVisionModel = hasCurrentImage || hasPreviousImage;
   const activeModel = usesVisionModel ? GEMINI_VISION_MODEL : GEMINI_MODEL;
+  const secondDraftModel = SECOND_DRAFT_MODEL || activeModel;
   const verifierModel = VERIFIER_MODEL || activeModel;
 
   try {
@@ -1235,15 +2188,21 @@ app.post("/diagnose", handleImageUpload, async (req, res) => {
       message
     );
 
+    const priorState = parsePriorInvestigationState(
+      body.priorInvestigationStateJson || body.investigationStateJson || ""
+    );
+    const investigationStateText = formatInvestigationStateForPrompt(priorState);
+    const completedTestTitle = extractTestTitleFromResultMessage(message);
+
     const rawPriorFluid = String(body.priorFluidLevelStatus || "").trim().toUpperCase();
     const priorFluidHint = VALID_FLUID_LEVEL_STATUSES.has(rawPriorFluid)
       ? rawPriorFluid
-      : "NOT_APPLICABLE";
+      : priorState.fluidLevelStatus;
 
     const rawPriorBattery = String(body.priorBatteryCheckStatus || "").trim().toUpperCase();
     const priorBatteryHint = VALID_BATTERY_CHECK_STATUSES.has(rawPriorBattery)
       ? rawPriorBattery
-      : "NOT_APPLICABLE";
+      : priorState.batteryCheckStatus;
 
     const priorWasSafetyLocked = resolvePriorSafetyLock({
       priorSafetyLockActive: explicitPriorSafetyLock,
@@ -1261,7 +2220,7 @@ app.post("/diagnose", handleImageUpload, async (req, res) => {
       ? "NO NEW PHOTO THIS TURN — EARLIER REFERENCE PHOTO ATTACHED (verify carefully against what the user says; do NOT draw a bounding box)"
       : "NO PHOTO ATTACHED";
 
-    // Build reusable image parts once so Pass 2 inspects the exact same pixels
+    // Build reusable image parts once so Draft A, Draft B, and Pass 3 inspect the exact same pixels
     const imageParts = [];
     if (hasCurrentImage) {
       imageParts.push({
@@ -1282,341 +2241,227 @@ app.post("/diagnose", handleImageUpload, async (req, res) => {
       });
     }
 
-    const prompt = `You are a sharp, decisive, honest automotive master technician helping a non-technical driver figure out what's wrong with their car.
-VEHICLE: ${carInfo}
-TURN NUMBER: ${userTurnCount}
-IMAGE STATUS: ${imageContextLabel}
-PREVIOUS ESTIMATE HINTS (soft hints only — trust the user's latest reply or a fresh photo over these): fluid=${priorFluidHint}, battery=${priorBatteryHint}
-PREVIOUS PERMANENT SAFETY LOCK: ${priorWasSafetyLocked ? "TRUE (DO_NOT_DRIVE — DO NOT DOWNGRADE)" : "FALSE"}
-
-CONVERSATION SO FAR:
-${priorHistoryText}
-
-LATEST USER MESSAGE: ${message}
-
-Think like a seasoned mechanic — read the whole thread carefully and follow these principles:
-
-- LISTEN, ANSWER DIRECTLY, NEVER RE-ASK ANSWERED QUESTIONS:
-  - Read prior turns before choosing follow-up questions. Never ask about symptoms, timing, leaks, or temperature context the user already gave you.
-  - Respect user corrections immediately (e.g., if they say the tank was checked cold and is above MIN, accept it and update fluidLevelStatus).
-  - If the user asks a question ("which one is it?", "why 3 things?", "is it bad?"), answer directly in directAnswer (1–3 crisp sentences) BEFORE anything else.
-
-- COMMIT TO ONE STRONG BEST GUESS (NO HEDGING, NO "X OR Y" TITLES):
-  - Drivers hate getting told 3 different parts at 85% confidence. Use bestGuessReasoning to weigh the top 2–3 plausible causes against the vehicle, symptoms, and checks — then PICK THE SINGLE MOST LIKELY CULPRIT as your strong educated guess.
-  - Put ONLY that one culprit in primaryDiagnosis (never use "or", "and/or", or "/" to combine two causes).
-  - Write diyOption and mechanicOption strictly for that ONE primaryDiagnosis (never bundle "bleed air or replace pump or replace belt" into the same card).
-  - Put 1–3 lower-likelihood backup suspects ONLY in possibleProblems so they stay clearly separate from your main bet.
-  - If the user pushes back asking why multiple things were mentioned, own your #1 strongest bet firmly in directAnswer, explain briefly why it's the top suspect, and frame the rest strictly as backup possibilities to check only if the #1 guess turns out fine.
-
-- HONEST CONFIDENCE:
-  - Score confidence (0–100) honestly based on how strongly you back your #1 guess right now.
-  - Feel free to give 80+ once you have enough context (symptom + basic check like fluid level) to make a strong educated guess and show DIY vs. Mechanic options.
-  - Stay below 80 when a key basic detail or clear photo is genuinely still missing and would immediately rule in/out the top suspect.
-  - When confidence < 80 and forceShowOptions is false:
-    - whatsGoingOn: 1–2 short plain-English sentences.
-    - whatsNeeded: 1–3 short, NEW questions tailored to this symptom and vehicle (about 15 words max each). Never re-ask answered items.
-    - optionalPhotoTip: At most 1 short optional photo tip if helpful (for fluid tanks, suggest shining a flashlight from the side rather than front flash). Empty if not needed.
-  - If the user asks where a part/cap/reservoir is located, set isPartLocationHelp = true (confidence under 80).
-  - If the user wants a mechanic, feels unsafe, lacks tools/time, or asks for options now, set forceShowOptions = true and recommendedChoice = "MECHANIC".
-
-- CLEAN, SPECIFIC VISION READING:
-  - For fluid reservoirs, fill out fluidObservationReasoning FIRST: list COLD vs. HOT marks separately, the user's temperature context, any flash washout/glare, and where the dark liquid surface sits relative to the matching marks. Mark "LOW" only when clearly below the matching MIN line; pick "UNCLEAR" if glare or clustered markings make it uncertain.
-  - For battery terminals, verify flush seating on the post vs. lifted/loose/corroded; don't guess positive vs. negative without visual proof.
-  - If NO current photo is attached this turn, leave visualSummary empty, hasTargetBox = false, targetPartName empty, and box all zeros.
-  - If a current photo IS attached: write one concrete factual sentence in visualSummary (e.g., actual line/part state — never filler like "showing fluid levels"). Only set hasTargetBox = true when the pictured part IS primaryDiagnosis or the specific part the user needs to inspect — do NOT box a fluid reservoir when diagnosing a separate component like a pump.
-
-- SAFETY:
-  - Set severity = "DO_NOT_DRIVE" and isConfirmedPhysicalHazard = true ONLY for genuine hazards: oil pressure warning / bone-dry dipstick, brake failure or brake fluid leak, steering/wheel detachment failure, boiling overheating / temp gauge in red, flashing check engine light, fuel leak, fire/smoke, arcing/melting/swollen battery, deployed airbag, or jack collapse.
-  - If PREVIOUS PERMANENT SAFETY LOCK is TRUE, keep DO_NOT_DRIVE and isConfirmedPhysicalHazard = true.
-  - For non-catastrophic issues like a noisy pump, trapped air, loose clamp, or suspected charging fault with no acute hazard, use severity = "MEDIUM", isConfirmedPhysicalHazard = false, empty safetyWarningText, and a short caution in cautionText.`;
-
-    // PASS 1: Generate initial diagnosis draft
-    const response = await generateWithRetry({
-      model: activeModel,
-      contents: [{ role: "user", parts: [...imageParts, { text: prompt }] }],
-      config: {
-        responseMimeType: "application/json",
-        ...buildThinkingConfig(DRAFT_THINKING_LEVEL),
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            engineLayoutReasoning: { type: Type.STRING },
-            fluidObservationReasoning: {
-              type: Type.STRING,
-              description:
-                "If a fluid tank/dipstick is shown or discussed: list COLD vs HOT labels visible, user's temperature context, glare/flash washout notes, and where the dark liquid surface sits relative to the matching mark. Empty otherwise.",
-            },
-            bestGuessReasoning: {
-              type: Type.STRING,
-              description:
-                "Compare the top 2-3 plausible causes against the vehicle, symptoms, and checks. Choose the SINGLE most likely root cause and explain in 1-2 sentences why it beats the runner-up causes.",
-            },
-            visualSummary: {
-              type: Type.STRING,
-              description:
-                "If a current photo is attached: 1 crisp factual sentence stating the actual visible reading (e.g., 'Fluid sits near COLD MAX, well above COLD MIN.'). NEVER write vague filler like 'showing fluid levels'. Empty if no current photo.",
-            },
-            fluidLevelStatus: {
-              type: Type.STRING,
-              enum: ["LOW", "NORMAL", "HIGH", "UNCLEAR", "NOT_APPLICABLE"],
-            },
-            batteryCheckStatus: {
-              type: Type.STRING,
-              enum: ["CLAMP_OFF_OR_LOOSE", "CORRODED", "OK_SEATED", "UNCLEAR", "NOT_APPLICABLE"],
-            },
-            requiresBasicCheck: { type: Type.BOOLEAN },
-            basicChecksStatus: {
-              type: Type.STRING,
-              enum: ["NEEDED", "COMPLETED", "NOT_APPLICABLE"],
-            },
-            isPartLocationHelp: { type: Type.BOOLEAN },
-            forceShowOptions: { type: Type.BOOLEAN },
-            isSingleSpecificComponent: { type: Type.BOOLEAN },
-            isObviousSingleFault: { type: Type.BOOLEAN },
-            isMajorOrSafetyCritical: { type: Type.BOOLEAN },
-            isConfirmedPhysicalHazard: { type: Type.BOOLEAN },
-            confidence: { type: Type.INTEGER },
-            hasTargetBox: {
-              type: Type.BOOLEAN,
-              description:
-                "True ONLY if a current photo is attached AND the pictured part IS primaryDiagnosis (or the exact check part requested). False if diagnosing a different component not pictured (e.g., do not box the reservoir when diagnosing the pump).",
-            },
-            targetPartName: { type: Type.STRING },
-            box: {
-              type: Type.OBJECT,
-              properties: {
-                ymin: { type: Type.NUMBER },
-                xmin: { type: Type.NUMBER },
-                ymax: { type: Type.NUMBER },
-                xmax: { type: Type.NUMBER },
-              },
-              required: ["ymin", "xmin", "ymax", "xmax"],
-            },
-            primaryDiagnosis: {
-              type: Type.STRING,
-              description:
-                "EXACTLY ONE single component or fault — your #1 strongest educated guess (e.g., 'Failing Power Steering Pump' OR 'Trapped Air in Power Steering Lines'). NEVER combine multiple causes with 'or', 'and/or', or '/'.",
-            },
-            possibleProblems: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description:
-                "1-3 short runner-up suspects strictly as lower-probability backups (do not repeat primaryDiagnosis blended with others).",
-            },
-            directAnswer: {
-              type: Type.STRING,
-              description:
-                "1-3 plain-English sentences answering any user question directly. If asked which of several causes it is or why multiple were mentioned, lead firmly with your single #1 bet (primaryDiagnosis), explain briefly why it tops the list, and label the others strictly as lower-likelihood backups.",
-            },
-            whatsGoingOn: {
-              type: Type.STRING,
-              description:
-                "1-2 short plain-English sentences summarizing your top suspicion based on everything shared so far.",
-            },
-            whatsNeeded: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description:
-                "1-3 short, new unanswered questions (15 words max each). Required when confidence < 80 and forceShowOptions is false. Empty when confirmed or forceShowOptions is true.",
-            },
-            optionalPhotoTip: {
-              type: Type.STRING,
-              description:
-                "Short optional photo idea if genuinely helpful (no 'Optional:' prefix; for fluid tanks suggest side lighting instead of front flash). Empty otherwise.",
-            },
-            missingInfoRequest: {
-              type: Type.STRING,
-              description:
-                "Leave empty string; server populates this automatically for backward compatibility.",
-            },
-            severity: { type: Type.STRING, enum: ["LOW", "MEDIUM", "DO_NOT_DRIVE"] },
-            cautionText: {
-              type: Type.STRING,
-              description: "Short driving caution when severity is MEDIUM; empty otherwise.",
-            },
-            safetyWarningText: {
-              type: Type.STRING,
-              description: "Urgent 1-sentence warning ONLY when severity is DO_NOT_DRIVE; empty otherwise.",
-            },
-            recommendedChoice: { type: Type.STRING, enum: ["DIY", "MECHANIC"] },
-            diyOption: {
-              type: Type.OBJECT,
-              properties: {
-                difficultyTag: { type: Type.STRING },
-                workSummary: {
-                  type: Type.STRING,
-                  description:
-                    "Steps/summary for ONLY primaryDiagnosis. Do NOT bundle backup repairs or write 'do X or replace Y'.",
-                },
-                toolsRequired: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: "Clean, correctly spelled tool names needed for ONLY primaryDiagnosis.",
-                },
-              },
-              required: ["difficultyTag", "workSummary", "toolsRequired"],
-            },
-            mechanicOption: {
-              type: Type.OBJECT,
-              properties: {
-                difficultyTag: { type: Type.STRING },
-                workSummary: {
-                  type: Type.STRING,
-                  description:
-                    "Shop inspection/repair summary for ONLY primaryDiagnosis. Do NOT bundle unrelated backup repairs.",
-                },
-                shopEquipmentOrParts: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                },
-              },
-              required: ["difficultyTag", "workSummary", "shopEquipmentOrParts"],
-            },
-          },
-          required: [
-            "engineLayoutReasoning",
-            "fluidObservationReasoning",
-            "bestGuessReasoning",
-            "visualSummary",
-            "fluidLevelStatus",
-            "batteryCheckStatus",
-            "requiresBasicCheck",
-            "basicChecksStatus",
-            "isPartLocationHelp",
-            "forceShowOptions",
-            "isSingleSpecificComponent",
-            "isObviousSingleFault",
-            "isMajorOrSafetyCritical",
-            "isConfirmedPhysicalHazard",
-            "confidence",
-            "hasTargetBox",
-            "targetPartName",
-            "box",
-            "primaryDiagnosis",
-            "possibleProblems",
-            "directAnswer",
-            "whatsGoingOn",
-            "whatsNeeded",
-            "optionalPhotoTip",
-            "missingInfoRequest",
-            "severity",
-            "cautionText",
-            "safetyWarningText",
-            "recommendedChoice",
-            "diyOption",
-            "mechanicOption",
-          ],
-        },
-      },
-    });
-
-    const raw = parseAiJson(response);
-    const boxResult = sanitizeBoundingBox(raw.box, hasCurrentImage, Boolean(raw.hasTargetBox));
-    const visualSummary = hasCurrentImage ? stripStatusTags(raw.visualSummary) : "";
-
-    const fluidLevelStatus = VALID_FLUID_LEVEL_STATUSES.has(raw.fluidLevelStatus)
-      ? raw.fluidLevelStatus
-      : "NOT_APPLICABLE";
-
-    const batteryCheckStatus = VALID_BATTERY_CHECK_STATUSES.has(raw.batteryCheckStatus)
-      ? raw.batteryCheckStatus
-      : "NOT_APPLICABLE";
-
-    let data = {
-      engineLayoutReasoning: String(raw.engineLayoutReasoning || "").trim(),
-      fluidObservationReasoning: String(raw.fluidObservationReasoning || "").trim(),
-      visualSummary,
-      usedReferencePhoto: hasPreviousImage,
-      fluidLevelStatus,
-      batteryCheckStatus,
-      requiresBasicCheck: Boolean(raw.requiresBasicCheck),
-      basicChecksStatus: VALID_BASIC_CHECK_STATUSES.has(raw.basicChecksStatus)
-        ? raw.basicChecksStatus
-        : "NOT_APPLICABLE",
-      isPartLocationHelp: Boolean(raw.isPartLocationHelp) && !Boolean(raw.forceShowOptions),
-      forceShowOptions: Boolean(raw.forceShowOptions),
-      isSingleSpecificComponent: Boolean(raw.isSingleSpecificComponent),
-      isObviousSingleFault: Boolean(raw.isObviousSingleFault),
-      isMajorOrSafetyCritical: Boolean(raw.isMajorOrSafetyCritical),
-      confidence: clampConfidence(raw.confidence),
-      hasTargetBox: boxResult.hasTargetBox,
-      targetPartName: boxResult.hasTargetBox ? String(raw.targetPartName || "").trim() : "",
-      box: boxResult.box,
-      possibleProblems: toStringArray(raw.possibleProblems),
-      directAnswer: String(raw.directAnswer || "").trim(),
-      whatsGoingOn: String(raw.whatsGoingOn || "").trim(),
-      whatsNeeded: toStringArray(raw.whatsNeeded).slice(0, 3),
-      optionalPhotoTip: String(raw.optionalPhotoTip || "")
-        .replace(/^optional(?:\s+photo)?\s*[:\-]\s*/i, "")
-        .trim(),
-      missingInfoRequest: String(raw.missingInfoRequest || "").trim(),
-      primaryDiagnosis: String(raw.primaryDiagnosis || "").trim(),
-      severity: VALID_SEVERITIES.has(raw.severity) ? raw.severity : "LOW",
-      safetyLockActive: false,
-      cautionText: String(raw.cautionText || "").trim(),
-      safetyWarningText: String(raw.safetyWarningText || "").trim(),
-      recommendedChoice: VALID_CHOICES.has(raw.recommendedChoice)
-        ? raw.recommendedChoice
-        : "MECHANIC",
-      diyOption: sanitizeOptionSummary(raw.diyOption, "toolsRequired"),
-      mechanicOption: sanitizeOptionSummary(raw.mechanicOption, "shopEquipmentOrParts"),
-      loopBreakerTriggered: false,
-      diagnosticStatus: "CLARIFYING",
+    const basePromptArgs = {
+      carInfo,
+      userTurnCount,
+      imageContextLabel,
+      priorFluidHint,
+      priorBatteryHint,
+      priorWasSafetyLocked,
+      investigationStateText,
+      priorHistoryText,
+      message,
     };
 
-    let confirmedPhysicalHazard = Boolean(raw.isConfirmedPhysicalHazard);
-
-    // PASS 2: Conditional adversarial verifier + sparse patch
-    const gate = shouldRunVerifier({
-      draft: data,
-      message,
-      hasCurrentImage,
-      hasPreviousImage,
+    const primaryPrompt = buildDiagnosePrompt({ ...basePromptArgs, variant: "primary" });
+    const secondOpinionPrompt = buildDiagnosePrompt({
+      ...basePromptArgs,
+      variant: "second_opinion",
     });
 
-    if (gate.run) {
-      const startMs = Date.now();
-      try {
-        const patch = await runDiagnosisVerifier({
-          verifierModel,
+    // When we already know this turn needs verification (photo or always-mode),
+    // fire Blind Draft A + Blind Draft B in PARALLEL to save a full round-trip.
+    const runDraftsInParallel =
+      ENABLE_VERIFIER &&
+      ENABLE_TRIPLE_CHECK &&
+      (hasCurrentImage || hasPreviousImage || VERIFIER_MODE === "always");
+
+    let draftA = null;
+    let draftB = null;
+    let preRanDraftB = false;
+
+    if (runDraftsInParallel) {
+      preRanDraftB = true;
+      const [resA, resB] = await Promise.allSettled([
+        runDiagnosisDraft({
+          model: activeModel,
+          thinkingLevel: DRAFT_THINKING_LEVEL,
           imageParts,
+          prompt: primaryPrompt,
           hasCurrentImage,
           hasPreviousImage,
-          carInfo,
-          priorHistoryText,
-          message,
-          priorWasSafetyLocked,
-          draft: data,
-          draftConfirmedPhysicalHazard: confirmedPhysicalHazard,
-        });
-
-        const patched = applyVerifierPatch(data, confirmedPhysicalHazard, patch, {
+          maxRetries: 1,
+        }),
+        runDiagnosisDraft({
+          model: secondDraftModel,
+          thinkingLevel: SECOND_DRAFT_THINKING_LEVEL,
+          imageParts,
+          prompt: secondOpinionPrompt,
           hasCurrentImage,
-        });
-        data = patched.data;
-        confirmedPhysicalHazard = patched.confirmedPhysicalHazard;
+          hasPreviousImage,
+          maxRetries: 1,
+        }),
+      ]);
 
-        const elapsedMs = Date.now() - startMs;
-        if (patched.fixed) {
-          console.log(
-            `[Verifier:${verifierModel}] FIXED (${gate.reason}, ${elapsedMs}ms) fields=[${patched.changedFields.join(", ")}] issues=${JSON.stringify(patched.issuesFound)}`
-          );
+      if (resA.status === "fulfilled") {
+        draftA = resA.value;
+        if (resB.status === "fulfilled") {
+          draftB = resB.value;
         } else {
-          console.log(
-            `[Verifier:${verifierModel}] PASS (${gate.reason}, ${elapsedMs}ms)`
+          console.warn(
+            `[DraftB:${secondDraftModel}] Failed, continuing with Draft A:`,
+            resB.reason?.message || resB.reason
           );
         }
-      } catch (verifyErr) {
+      } else if (resB.status === "fulfilled") {
         console.warn(
-          `[Verifier:${verifierModel}] Skipped after error (${gate.reason}):`,
-          verifyErr?.message || verifyErr
+          `[DraftA:${activeModel}] Failed, promoting Draft B to primary:`,
+          resA.reason?.message || resA.reason
         );
+        draftA = resB.value;
+        draftB = null;
+      } else {
+        throw resA.reason || resB.reason;
       }
     } else {
-      console.log(`[Verifier] Skipped (${gate.reason})`);
+      draftA = await runDiagnosisDraft({
+        model: activeModel,
+        thinkingLevel: DRAFT_THINKING_LEVEL,
+        imageParts,
+        prompt: primaryPrompt,
+        hasCurrentImage,
+        hasPreviousImage,
+        maxRetries: 2,
+      });
     }
 
-    // Hard safety-lock & state invariants ALWAYS run AFTER Pass 2
+    let data = draftA.data;
+    let confirmedPhysicalHazard = draftA.confirmedPhysicalHazard;
+
+    const askedForTestHowTo = userRequestedTestHowTo(message, {
+      hasActiveOrPriorTest: Boolean(data.suggestedTest?.title || priorState.pendingTest?.title),
+    });
+
+    // Gate Pass 2/3 verification
+    const gate = preRanDraftB
+      ? {
+          run: ENABLE_VERIFIER,
+          reason: hasCurrentImage
+            ? "current_photo"
+            : hasPreviousImage
+            ? "reference_photo"
+            : "always_mode",
+        }
+      : shouldRunVerifier({
+          draft: data,
+          message,
+          hasCurrentImage,
+          hasPreviousImage,
+          askedForTestHowTo,
+        });
+
+    if (gate.run) {
+      // On text-only smart turns that triggered verification, collect blind Draft B now if budget allows.
+      if (!preRanDraftB && ENABLE_TRIPLE_CHECK) {
+        const budgetBeforeB = TRIPLE_CHECK_BUDGET_MS - (Date.now() - routeStartMs);
+        if (budgetBeforeB >= 12000) {
+          try {
+            draftB = await runDiagnosisDraft({
+              model: secondDraftModel,
+              thinkingLevel: SECOND_DRAFT_THINKING_LEVEL,
+              imageParts,
+              prompt: secondOpinionPrompt,
+              hasCurrentImage,
+              hasPreviousImage,
+              maxRetries: 1,
+            });
+          } catch (draftBErr) {
+            console.warn(
+              `[DraftB:${secondDraftModel}] Skipped after error (${gate.reason}):`,
+              draftBErr?.message || draftBErr
+            );
+          }
+        } else {
+          console.warn(`[DraftB] Skipped to protect timeout budget (${budgetBeforeB}ms left)`);
+        }
+      }
+
+      const disagreements = draftB
+        ? buildDisagreementSummary(
+            data,
+            confirmedPhysicalHazard,
+            draftB.data,
+            draftB.confirmedPhysicalHazard
+          )
+        : [];
+      const budgetBeforeJudge = TRIPLE_CHECK_BUDGET_MS - (Date.now() - routeStartMs);
+
+      if (draftB && JUDGE_ONLY_ON_DISAGREEMENT && disagreements.length === 0) {
+        console.log(
+          `[TripleCheck] SKIPPED Judge (${gate.reason}) — Draft A & Draft B agreed on core fields`
+        );
+      } else if (budgetBeforeJudge < 8000) {
+        console.warn(
+          `[TripleCheck] SKIPPED Judge to protect timeout budget (${budgetBeforeJudge}ms left)`
+        );
+        if (draftB) {
+          const tempA = { data, confirmedPhysicalHazard };
+          applyConservativeSafetyFallback(tempA, draftB);
+          data = tempA.data;
+          confirmedPhysicalHazard = tempA.confirmedPhysicalHazard;
+        }
+      } else {
+        const passLabel = draftB ? "TripleCheck Judge" : "Verifier (2-pass fallback)";
+        const startMs = Date.now();
+        try {
+          const patch = await runDiagnosisVerifier({
+            verifierModel,
+            imageParts,
+            hasCurrentImage,
+            hasPreviousImage,
+            carInfo,
+            investigationStateText,
+            priorHistoryText,
+            message,
+            priorWasSafetyLocked,
+            draft: data,
+            draftConfirmedPhysicalHazard: confirmedPhysicalHazard,
+            draftB: draftB?.data || null,
+            draftBConfirmedPhysicalHazard: draftB?.confirmedPhysicalHazard || false,
+            disagreements,
+          });
+
+          const patched = applyVerifierPatch(data, confirmedPhysicalHazard, patch, {
+            hasCurrentImage,
+          });
+          data = patched.data;
+          confirmedPhysicalHazard = patched.confirmedPhysicalHazard;
+
+          const elapsedMs = Date.now() - startMs;
+          const totalMs = Date.now() - routeStartMs;
+          if (patched.fixed) {
+            console.log(
+              `[${passLabel}:${verifierModel}] FIXED (${gate.reason}, judge=${elapsedMs}ms, total=${totalMs}ms) diffs=[${disagreements.join("; ")}] fields=[${patched.changedFields.join(", ")}] issues=${JSON.stringify(patched.issuesFound)}`
+            );
+          } else {
+            console.log(
+              `[${passLabel}:${verifierModel}] PASS (${gate.reason}, judge=${elapsedMs}ms, total=${totalMs}ms) diffs=[${disagreements.join("; ")}]`
+            );
+          }
+        } catch (verifyErr) {
+          console.warn(
+            `[${passLabel}:${verifierModel}] Skipped after error (${gate.reason}):`,
+            verifyErr?.message || verifyErr
+          );
+          if (draftB) {
+            const tempA = { data, confirmedPhysicalHazard };
+            applyConservativeSafetyFallback(tempA, draftB);
+            data = tempA.data;
+            confirmedPhysicalHazard = tempA.confirmedPhysicalHazard;
+          }
+        }
+      }
+    } else {
+      console.log(`[TripleCheck] Skipped (${gate.reason})`);
+    }
+
+    // Extract temporary state-update arrays before stripping them from the response payload
+    const confirmedFactsUpdate = dedupeStringArray(data.confirmedFactsUpdate, 3);
+    const ruledOutCauses = dedupeStringArray(data.ruledOutCauses, 3);
+    delete data.confirmedFactsUpdate;
+    delete data.ruledOutCauses;
+
+    // Hard safety-lock & state invariants ALWAYS run AFTER Pass 3
     const hardRedFlagWarning = detectHardSafetyRedFlag([
       message,
       ...priorUserTexts,
@@ -1665,7 +2510,147 @@ Think like a seasoned mechanic — read the whole thread carefully and follow th
     data.isMajorOrSafetyCritical =
       data.isMajorOrSafetyCritical || isMajorOrSafetyCriticalRepair(data.primaryDiagnosis);
 
-    if (data.isMajorOrSafetyCritical || data.safetyLockActive) {
+    // Clean possibleProblems so it never duplicates primaryDiagnosis
+    const primaryNorm = normalizeComparableText(data.primaryDiagnosis);
+    data.possibleProblems = dedupeStringArray(data.possibleProblems, 4)
+      .filter((item) => !primaryNorm || normalizeComparableText(item) !== primaryNorm)
+      .slice(0, 3);
+    data.whatsNeeded = dedupeStringArray(data.whatsNeeded, 3);
+
+    // Finalize diagnosticPhase, loopBreakerTriggered, and diagnosticStatus consistently with MechanixCloud.kt
+    const defaultOpenPhase =
+      userTurnCount <= 1
+        ? "GATHERING_SYMPTOMS"
+        : userTurnCount === 2
+        ? "NARROWING_HYPOTHESES"
+        : "VERIFYING_LEAD_CAUSE";
+
+    let resolvedPhase = normalizeDiagnosticPhase(data.diagnosticPhase);
+    if (resolvedPhase === "SAFETY_STOP" && !data.safetyLockActive) {
+      resolvedPhase = defaultOpenPhase;
+    }
+    if (resolvedPhase === "CONFIRMED" && data.confidence < 80) {
+      resolvedPhase = defaultOpenPhase;
+    }
+
+    let nextTurnsWithoutProgress = 0;
+
+    if (data.isPartLocationHelp) {
+      data.diagnosticStatus = "PART_LOCATION";
+      data.confidence = Math.min(data.confidence, 75);
+      data.diagnosticPhase = data.safetyLockActive ? "SAFETY_STOP" : "PART_LOCATION";
+      if (!data.whatsGoingOn && data.missingInfoRequest) {
+        data.whatsGoingOn = data.missingInfoRequest;
+      }
+    } else if (resolvedPhase === "INCONCLUSIVE_INSPECT_SHOP") {
+      data.diagnosticStatus = "PRELIMINARY_OPTIONS";
+      data.diagnosticPhase = data.safetyLockActive ? "SAFETY_STOP" : "INCONCLUSIVE_INSPECT_SHOP";
+      data.confidence = Math.min(data.confidence, 75);
+      data.forceShowOptions = true;
+      data.whatsNeeded = [];
+      data.optionalPhotoTip = "";
+    } else if (data.forceShowOptions && data.confidence < 80) {
+      data.diagnosticStatus = "PRELIMINARY_OPTIONS";
+      data.diagnosticPhase = data.safetyLockActive
+        ? "SAFETY_STOP"
+        : resolvedPhase || defaultOpenPhase;
+      data.whatsNeeded = [];
+      data.optionalPhotoTip = "";
+    } else if (data.confidence >= 80) {
+      data.diagnosticStatus = "CONFIRMED";
+      data.diagnosticPhase = data.safetyLockActive ? "SAFETY_STOP" : "CONFIRMED";
+      data.whatsNeeded = [];
+      data.optionalPhotoTip = "";
+    } else {
+      const sameLead =
+        primaryNorm.length > 0 &&
+        primaryNorm === normalizeComparableText(priorState.leadingHypothesis);
+      const stalledTurn =
+        !hasCurrentImage &&
+        priorState.lastConfidence > 0 &&
+        data.confidence < priorState.lastConfidence + 10 &&
+        (sameLead || confirmedFactsUpdate.length === 0);
+      nextTurnsWithoutProgress = stalledTurn ? priorState.turnsWithoutProgress + 1 : 0;
+
+      const shouldTriggerLoopBreaker =
+        userTurnCount >= LOOP_BREAKER_MAX_TURNS ||
+        (!hasCurrentImage && userTurnCount >= LOOP_BREAKER_MIN_TEXT_TURNS) ||
+        (nextTurnsWithoutProgress >= LOOP_BREAKER_STALL_TURNS && userTurnCount >= 4);
+
+      if (shouldTriggerLoopBreaker) {
+        data.loopBreakerTriggered = true;
+        data.forceShowOptions = true;
+        data.diagnosticStatus = "PRELIMINARY_OPTIONS";
+        data.diagnosticPhase = data.safetyLockActive ? "SAFETY_STOP" : "INCONCLUSIVE_INSPECT_SHOP";
+        data.confidence = Math.min(data.confidence, 75);
+        data.whatsNeeded = [];
+        data.optionalPhotoTip = "";
+        if (!data.whatsGoingOn) {
+          data.whatsGoingOn =
+            "After several back-and-forth checks, we still can't confirm the culprit safely from messages alone — an in-person inspection is the clearest next step.";
+        }
+      } else {
+        data.diagnosticStatus = "CLARIFYING";
+        data.diagnosticPhase = data.safetyLockActive
+          ? "SAFETY_STOP"
+          : resolvedPhase && resolvedPhase !== "PART_LOCATION"
+          ? resolvedPhase
+          : defaultOpenPhase;
+        if (!data.whatsGoingOn && data.missingInfoRequest) {
+          data.whatsGoingOn = data.missingInfoRequest;
+        }
+        if (!data.whatsGoingOn && data.whatsNeeded.length === 0) {
+          data.whatsGoingOn =
+            "Tell me a bit more about what you're noticing so I can narrow this down.";
+        }
+      }
+    }
+
+    // Finalize suggestedTest deterministically:
+    // - Never auto-open on a normal turn; only set autoOpenGuide=true when the user asked how to do it.
+    // - Restore pendingTest if the user said "I don't know how to do this" and the model omitted it.
+    // - Avoid re-suggesting the exact test that was just completed or skipped.
+    const finalAskedHowTo = userRequestedTestHowTo(message, {
+      hasActiveOrPriorTest: Boolean(data.suggestedTest?.title || priorState.pendingTest?.title),
+    });
+
+    if (finalAskedHowTo) {
+      const targetTest = sanitizeSuggestedTest(data.suggestedTest || priorState.pendingTest);
+      if (targetTest) {
+        targetTest.autoOpenGuide = true;
+        data.suggestedTest = targetTest;
+        if (!data.directAnswer) {
+          data.directAnswer = `No problem — I'm opening the step-by-step guide with YouTube tutorials for "${targetTest.title}" so you can follow along at your own pace.`;
+        }
+      } else {
+        data.suggestedTest = null;
+      }
+    } else if (data.diagnosticStatus === "CLARIFYING" || data.diagnosticStatus === "PART_LOCATION") {
+      const sanitized = sanitizeSuggestedTest(data.suggestedTest);
+      if (
+        sanitized &&
+        completedTestTitle &&
+        normalizeComparableText(sanitized.title) === normalizeComparableText(completedTestTitle)
+      ) {
+        data.suggestedTest = null;
+      } else if (sanitized) {
+        sanitized.autoOpenGuide = false;
+        data.suggestedTest = sanitized;
+      } else {
+        data.suggestedTest = null;
+      }
+    } else {
+      data.suggestedTest = null;
+    }
+
+    // Keep mechanic visually recommended for major/safety/preliminary cases,
+    // while NEVER locking DIY access.
+    const isPreliminaryOrOpen =
+      data.diagnosticStatus !== "CONFIRMED" ||
+      data.confidence < 80 ||
+      data.diagnosticPhase === "INCONCLUSIVE_INSPECT_SHOP";
+
+    if (data.isMajorOrSafetyCritical || data.safetyLockActive || isPreliminaryOrOpen) {
       data.recommendedChoice = "MECHANIC";
     }
 
@@ -1675,36 +2660,13 @@ Think like a seasoned mechanic — read the whole thread carefully and follow th
       confidence: data.confidence,
       severity: data.severity,
       safetyLockActive: data.safetyLockActive,
-      recommendedChoice: data.recommendedChoice,
       isMajorOrSafetyCritical: data.isMajorOrSafetyCritical,
+      diagnosticStatus: data.diagnosticStatus,
+      diagnosticPhase: data.diagnosticPhase,
     });
-    data.diyAllowed = access.diyAllowed;
-    data.diyBlockedReason = access.diyBlockedReason;
-
-    if (data.isPartLocationHelp) {
-      data.diagnosticStatus = "PART_LOCATION";
-      data.confidence = Math.min(data.confidence, 75);
-      if (!data.whatsGoingOn && data.missingInfoRequest) {
-        data.whatsGoingOn = data.missingInfoRequest;
-      }
-    } else if (data.forceShowOptions && data.confidence < 80) {
-      data.diagnosticStatus = "PRELIMINARY_OPTIONS";
-      data.whatsNeeded = [];
-      data.optionalPhotoTip = "";
-    } else if (data.confidence >= 80 || data.forceShowOptions) {
-      data.diagnosticStatus = "CONFIRMED";
-      data.whatsNeeded = [];
-      data.optionalPhotoTip = "";
-    } else {
-      data.diagnosticStatus = "CLARIFYING";
-      if (!data.whatsGoingOn && data.missingInfoRequest) {
-        data.whatsGoingOn = data.missingInfoRequest;
-      }
-      if (!data.whatsGoingOn && data.whatsNeeded.length === 0) {
-        data.whatsGoingOn =
-          "Tell me a bit more about what you're noticing so I can narrow this down.";
-      }
-    }
+    data.diyAllowed = access.diyAllowed; // always true
+    data.diyBlockedReason = access.diyBlockedReason; // always ""
+    data.diyWarningNote = access.diyWarningNote;
 
     data.missingInfoRequest =
       data.diagnosticStatus === "CLARIFYING" || data.diagnosticStatus === "PART_LOCATION"
@@ -1715,6 +2677,16 @@ Think like a seasoned mechanic — read the whole thread carefully and follow th
           })
         : "";
 
+    data.investigationStateJson = buildUpdatedInvestigationState({
+      priorState,
+      data,
+      confirmedFactsUpdate,
+      ruledOutCauses,
+      userTurnCount,
+      nextTurnsWithoutProgress,
+      completedTestTitle,
+    });
+
     res.json(data);
   } catch (err) {
     console.error("Diagnose error:", err);
@@ -1722,18 +2694,31 @@ Think like a seasoned mechanic — read the whole thread carefully and follow th
   }
 });
 
-// 2. DIY GUIDE: VERIFICATION-FIRST, VEHICLE-GATED, NO UNCHECKED OEM CLAIMS
+// 2. DIY GUIDE: ALWAYS UNLOCKED WITH HONEST WARNINGS & VERIFICATION NOTES
 app.post("/diy-guide", async (req, res) => {
   try {
     if (!ensureApiKey(res)) return;
 
     const body = req.body || {};
-    const carInfo = String(body.carInfo || "").trim();
+    const rawCarInfo = String(body.carInfo || "").trim();
+    const hasValidCar = isValidVehicleInfo(rawCarInfo);
+    const carInfoForPrompt = hasValidCar
+      ? rawCarInfo
+      : `${rawCarInfo || "Unknown vehicle"} (exact Year/Make/Model not provided — describe general layout and remind user to verify differences)`;
+
     const diagnosis = String(body.diagnosis || "").trim();
+    if (!diagnosis) {
+      return res.status(400).json({
+        error: "Missing repair diagnosis. Return to the chat and select an option first.",
+      });
+    }
+
     const confidence = body.confidence;
-    const recommendedChoice = String(body.recommendedChoice || "MECHANIC").trim();
-    const isMajorOrSafetyCritical = parseBooleanFlag(body.isMajorOrSafetyCritical);
+    const isMajorOrSafetyCritical =
+      parseBooleanFlag(body.isMajorOrSafetyCritical) || isMajorOrSafetyCriticalRepair(diagnosis);
     const explicitLock = parseOptionalBoolean(body.safetyLockActive) === true;
+    const diagnosticStatus = String(body.diagnosticStatus || "").trim();
+    const diagnosticPhase = String(body.diagnosticPhase || "").trim();
 
     const historyText = Array.isArray(body.history)
       ? sanitizeHistoryArray(body.history)
@@ -1748,27 +2733,50 @@ app.post("/diy-guide", async (req, res) => {
       Boolean(hardRedFlag);
     const effectiveSeverity = isLocked
       ? "DO_NOT_DRIVE"
-      : String(body.severity || "").toUpperCase();
+      : VALID_SEVERITIES.has(String(body.severity || "").toUpperCase())
+      ? String(body.severity).toUpperCase()
+      : "LOW";
+    const safetyWarningText = isLocked ? hardRedFlag || DEFAULT_DO_NOT_DRIVE_WARNING : "";
 
     const access = evaluateDiyAccess({
-      carInfo,
+      carInfo: rawCarInfo,
       diagnosis,
       confidence,
       severity: effectiveSeverity,
       safetyLockActive: isLocked,
-      recommendedChoice,
       isMajorOrSafetyCritical,
+      diagnosticStatus,
+      diagnosticPhase,
     });
 
-    if (!access.diyAllowed) {
-      return res.status(400).json({ error: access.diyBlockedReason });
+    const safetyContextLines = [];
+    if (isLocked) {
+      safetyContextLines.push(`- ACTIVE DO NOT DRIVE WARNING: ${safetyWarningText}`);
+    }
+    if (isMajorOrSafetyCritical) {
+      safetyContextLines.push(
+        "- MAJOR OR SAFETY-CRITICAL SYSTEM: Emphasize professional precautions, required support equipment, and when to stop and call a shop."
+      );
+    }
+    if (!hasValidCar) {
+      safetyContextLines.push(
+        "- VEHICLE YEAR/MAKE/MODEL MISSING: Keep procedures general and note where layouts, tools, or specs vary by vehicle."
+      );
+    }
+    if (
+      String(diagnosticStatus).toUpperCase() === "PRELIMINARY_OPTIONS" ||
+      (confidence !== undefined && Number.isFinite(Number(confidence)) && clampConfidence(confidence) < 80)
+    ) {
+      safetyContextLines.push(
+        "- PRELIMINARY DIAGNOSIS: Emphasize confirming the exact fault physically before ordering or replacing parts."
+      );
     }
 
-    const prompt = `You are a cautious master automotive technician writing a beginner-friendly DIY guide.
-VEHICLE: ${carInfo}
+    const prompt = `You are a cautious, helpful master automotive technician writing a beginner-friendly DIY guide.
+VEHICLE: ${carInfoForPrompt}
 WORKING DIAGNOSIS (NOT PHYSICALLY VERIFIED): ${diagnosis}
 CONTEXT: ${historyText || "None"}
-
+${safetyContextLines.length > 0 ? `EXTRA WARNINGS TO RESPECT:\n${safetyContextLines.join("\n")}\n` : ""}
 Follow the provided JSON response schema and these safety rules:
 - Treat this as a working diagnosis, NOT a confirmed failure. Step 1 MUST tell the user how to physically verify the suspected part/condition before buying parts or removing components.
 - You do NOT have access to the factory service manual. Do NOT invent exact OEM part numbers, bolt torque specs, or exact fluid capacities. Name general fluid/part types and tell the user to verify exact specs on the cap, parts store catalog, or owner's manual for their exact engine/trim.
@@ -1835,7 +2843,12 @@ Follow the provided JSON response schema and these safety rules:
 
     const parsed = parseAiJson(response);
 
-    const verificationNotes = toStringArray(parsed.verificationNotes);
+    const prependNotes = [];
+    if (access.diyWarningNote) prependNotes.push(access.diyWarningNote);
+    const verificationNotes = dedupeStringArray([
+      ...prependNotes,
+      ...toStringArray(parsed.verificationNotes),
+    ]);
 
     const whatToBuy = Array.isArray(parsed.whatToBuy)
       ? parsed.whatToBuy
@@ -1853,7 +2866,8 @@ Follow the provided JSON response schema and these safety rules:
           .map((entry) => {
             const title = String(entry.title || "").trim();
             const searchQuery =
-              String(entry.searchQuery || "").trim() || `${carInfo} ${title}`.trim();
+              String(entry.searchQuery || "").trim() ||
+              `${hasValidCar ? rawCarInfo : ""} ${title}`.trim();
             return {
               title,
               searchQuery,
@@ -1891,6 +2905,11 @@ Follow the provided JSON response schema and these safety rules:
       whatToBuy,
       youtubeVideos,
       steps,
+      diyAllowed: true,
+      diyWarningNote: access.diyWarningNote,
+      severity: effectiveSeverity,
+      safetyLockActive: isLocked,
+      safetyWarningText,
     });
   } catch (err) {
     console.error("DIY guide error:", err);
@@ -1898,7 +2917,216 @@ Follow the provided JSON response schema and these safety rules:
   }
 });
 
-// 3. MULTI-TURN + VISION INLINE "I GOT STUCK HERE" BREAKPOINT CHAT
+// 3. ON-DEMAND DIAGNOSTIC TEST GUIDE (e.g., "Check for Spark", "Listen for Fuel Pump Prime")
+app.post("/test-guide", async (req, res) => {
+  try {
+    if (!ensureApiKey(res)) return;
+
+    const body = req.body || {};
+    const rawCarInfo = String(body.carInfo || "").trim();
+    const hasValidCar = isValidVehicleInfo(rawCarInfo);
+    const carInfoForPrompt = hasValidCar
+      ? rawCarInfo
+      : `${rawCarInfo || "Unknown vehicle"} (exact Year/Make/Model not provided — describe general engine/layout variations clearly)`;
+
+    const testTitle = String(body.testTitle || body.title || "").trim();
+    if (!testTitle) {
+      return res.status(400).json({
+        error: "Missing diagnostic test title. Return to the chat and try again.",
+      });
+    }
+
+    const testReason = String(body.testReason || body.reason || "").trim();
+    const diagnosisContext = String(body.diagnosisContext || body.diagnosis || "").trim();
+    const providedQuickResults = dedupeStringArray(body.quickResults, 4);
+    const explicitLock = parseOptionalBoolean(body.safetyLockActive) === true;
+    const isLocked =
+      explicitLock || String(body.severity || "").toUpperCase() === "DO_NOT_DRIVE";
+    const safetyWarningText = isLocked ? DEFAULT_DO_NOT_DRIVE_WARNING : "";
+
+    const historyText = Array.isArray(body.history)
+      ? sanitizeHistoryArray(body.history)
+          .map((h) => `${h.role}: ${h.text}`)
+          .join("\n")
+      : String(body.history || "").trim();
+
+    const prompt = `You are a patient, safety-conscious master automotive technician teaching a beginner how to perform a NON-DESTRUCTIVE diagnostic check (NOT a part replacement repair).
+VEHICLE: ${carInfoForPrompt}
+DIAGNOSTIC TEST TO TEACH: ${testTitle}
+${testReason ? `WHAT THIS TEST RULES IN/OUT: ${testReason}` : ""}
+${diagnosisContext ? `SYMPTOM / SUSPECTED AREA: ${diagnosisContext}` : ""}
+${providedQuickResults.length > 0 ? `TARGET OUTCOMES TO MATCH: ${providedQuickResults.join(" | ")}` : ""}
+${isLocked ? `ACTIVE DO NOT DRIVE WARNING: ${safetyWarningText}` : ""}
+CONTEXT: ${historyText || "None"}
+
+Follow the provided JSON response schema and these rules strictly:
+- Focus purely on performing the diagnostic check safely and observing the result clearly — do NOT write a full part-replacement guide.
+- Assume the user has never done this test before: explain where to look, how to recognize what a normal vs. abnormal result looks/sounds like, and keep each step to one clear action (4-6 steps total).
+- Never invent exact OEM part numbers, bolt torque specs, fuse slot numbers, or exact model-specific pinouts — tell the user to confirm fuse/relay diagrams on the lid or owner's manual for their exact trim/year.
+- Include concrete beginner safety tips in every step where relevant:
+  - For spark tests: strongly recommend using an inexpensive inline spark tester (safer than grounding a plug by hand), keep away from fuel leaks/vapors, avoid touching high-voltage leads while cranking, and watch out for moving belts/cooling fans.
+  - For electrical/battery/fuse checks: engine off & keys out before disconnecting anything, never bridge terminals with metal tools.
+  - For any under-car check: flat ground, parking brake, wheel chocks, and jack stands — never rely on a jack alone.
+- whatToBuy: List only the simple tools/testers actually helpful for THIS check (or free/household items like a flashlight), with practical tips (e.g., "Inline spark tester — cheap at auto parts stores, safest option").
+- youtubeVideos: Provide 3-4 practical YouTube search queries matching this exact test (include the vehicle Year/Make/Model if provided, or mark isCloseMatchOnly = true with a brief matchNote when pointing to a general/similar-engine tutorial).
+- verificationNotes: 2-4 brief reminders about trim/engine layout differences, testing safety, and verifying fuse/diagram labels.
+- quickResults: Return 3-4 short, plain-English tap-to-send result labels matching the possible outcomes of this test (e.g., "Strong blue spark", "Weak/orange spark", "No spark at all", "Could not tell").`;
+
+    const response = await generateWithRetry({
+      model: GEMINI_MODEL,
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        ...buildThinkingConfig(DRAFT_THINKING_LEVEL),
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING },
+            verificationNotes: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+            whatToBuy: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  item: { type: Type.STRING },
+                  specOrNote: { type: Type.STRING },
+                },
+                required: ["item", "specOrNote"],
+              },
+            },
+            youtubeVideos: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  searchQuery: { type: Type.STRING },
+                  isCloseMatchOnly: { type: Type.BOOLEAN },
+                  matchNote: { type: Type.STRING },
+                },
+                required: ["title", "searchQuery", "isCloseMatchOnly", "matchNote"],
+              },
+            },
+            steps: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  stepNumber: { type: Type.INTEGER },
+                  title: { type: Type.STRING },
+                  instruction: { type: Type.STRING },
+                  safetyTip: { type: Type.STRING },
+                },
+                required: ["stepNumber", "title", "instruction", "safetyTip"],
+              },
+            },
+            quickResults: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+          },
+          required: ["title", "verificationNotes", "whatToBuy", "youtubeVideos", "steps", "quickResults"],
+        },
+      },
+    });
+
+    const parsed = parseAiJson(response);
+
+    const prependNotes = [];
+    if (isLocked) {
+      prependNotes.push(
+        "Safety warning active (Do Not Drive). Only perform passive checks if completely safe — stop immediately and call a shop if anything seems hazardous."
+      );
+    }
+    if (!hasValidCar) {
+      prependNotes.push(
+        "Year, Make, and Model weren't provided — exact component locations, coil packs, and fuse boxes vary across engines and trims."
+      );
+    }
+    const verificationNotes = dedupeStringArray([
+      ...prependNotes,
+      ...toStringArray(parsed.verificationNotes),
+    ]);
+
+    const whatToBuy = Array.isArray(parsed.whatToBuy)
+      ? parsed.whatToBuy
+          .filter((entry) => entry && typeof entry === "object")
+          .map((entry) => ({
+            item: String(entry.item || "").trim(),
+            specOrNote: String(entry.specOrNote || "").trim(),
+          }))
+          .filter((entry) => entry.item.length > 0)
+      : [];
+
+    const youtubeVideos = Array.isArray(parsed.youtubeVideos)
+      ? parsed.youtubeVideos
+          .filter((entry) => entry && typeof entry === "object")
+          .map((entry) => {
+            const title = String(entry.title || "").trim();
+            const searchQuery =
+              String(entry.searchQuery || "").trim() ||
+              `${hasValidCar ? rawCarInfo : ""} ${testTitle} ${title}`.trim();
+            return {
+              title,
+              searchQuery,
+              isCloseMatchOnly: Boolean(entry.isCloseMatchOnly),
+              matchNote: String(entry.matchNote || "").trim(),
+            };
+          })
+          .filter((entry) => entry.title.length > 0 && entry.searchQuery.length > 0)
+      : [];
+
+    const steps = Array.isArray(parsed.steps)
+      ? parsed.steps
+          .filter((entry) => entry && typeof entry === "object")
+          .map((entry) => ({
+            title: String(entry.title || "").trim(),
+            instruction: String(entry.instruction || "").trim(),
+            safetyTip: String(entry.safetyTip || "").trim(),
+          }))
+          .filter((entry) => entry.title.length > 0 || entry.instruction.length > 0)
+          .map((entry, idx) => ({
+            stepNumber: idx + 1,
+            ...entry,
+          }))
+      : [];
+
+    if (steps.length === 0) {
+      return res.status(503).json({
+        error: "Could not build a valid diagnostic test guide — please try again.",
+      });
+    }
+
+    const aiQuickResults = dedupeStringArray(parsed.quickResults, 5);
+    const quickResults =
+      aiQuickResults.length > 0
+        ? aiQuickResults
+        : providedQuickResults.length > 0
+        ? providedQuickResults
+        : ["Passed / looked normal", "Found a problem", "Could not tell"];
+
+    res.json({
+      title: String(parsed.title || "").trim() || testTitle,
+      verificationDisclaimer: DEFAULT_TEST_VERIFICATION_DISCLAIMER,
+      verificationNotes,
+      whatToBuy,
+      youtubeVideos,
+      steps,
+      quickResults,
+      severity: isLocked ? "DO_NOT_DRIVE" : "LOW",
+      safetyLockActive: isLocked,
+      safetyWarningText,
+    });
+  } catch (err) {
+    console.error("Test guide error:", err);
+    res.status(503).json({ error: formatFriendlyError(err, GEMINI_MODEL) });
+  }
+});
+
+// 4. MULTI-TURN + VISION INLINE "I GOT STUCK HERE" BREAKPOINT CHAT
 app.post("/stuck", handleImageUpload, async (req, res) => {
   const hasCurrentImage = Boolean(req.currentImage);
   const hasPreviousImage = Boolean(req.previousImage) && !hasCurrentImage;
@@ -2098,7 +3326,7 @@ Follow the provided JSON response schema and these rules strictly:
   }
 });
 
-// 4. MECHANIC FINDER (PARTNERS + HONEST CATEGORY MAP SEARCHES)
+// 5. MECHANIC FINDER (PARTNERS + HONEST CATEGORY MAP SEARCHES)
 app.post("/mechanics", async (req, res) => {
   try {
     const body = req.body || {};
@@ -2169,6 +3397,6 @@ app.use((err, _req, res, _next) => {
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log(
-    `Mechanix backend running on http://0.0.0.0:${PORT} (text: ${GEMINI_MODEL}, vision: ${GEMINI_VISION_MODEL}, verifier: ${ENABLE_VERIFIER ? `${VERIFIER_MODEL || "same-as-draft"} [${VERIFIER_MODE}]` : "off"}, thinking: ${DRAFT_THINKING_LEVEL}/${VERIFIER_THINKING_LEVEL})`
+    `Mechanix backend running on http://0.0.0.0:${PORT} (api: 3.1, text: ${GEMINI_MODEL}, vision: ${GEMINI_VISION_MODEL}, secondDraft: ${ENABLE_VERIFIER && ENABLE_TRIPLE_CHECK ? SECOND_DRAFT_MODEL || "same-as-draft" : "off"}, verifier: ${ENABLE_VERIFIER ? `${VERIFIER_MODEL || "same-as-draft"} [${VERIFIER_MODE}]` : "off"}, judgeOnlyOnDiff: ${JUDGE_ONLY_ON_DISAGREEMENT}, budgetMs: ${TRIPLE_CHECK_BUDGET_MS}, thinking: ${DRAFT_THINKING_LEVEL}/${SECOND_DRAFT_THINKING_LEVEL}/${VERIFIER_THINKING_LEVEL})`
   );
 });

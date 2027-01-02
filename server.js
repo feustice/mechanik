@@ -3,6 +3,7 @@ import cors from "cors";
 import multer from "multer";
 import dotenv from "dotenv";
 import { GoogleGenAI, Type } from "@google/genai";
+import { applyEvidenceGate } from "./evidenceGate.js";
 
 dotenv.config();
 
@@ -28,8 +29,8 @@ const TRIPLE_CHECK_BUDGET_MS = Math.max(15000, Number(process.env.TRIPLE_CHECK_B
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB per image
 const MAX_INVESTIGATION_STATE_CHARS = 65536; // Matches MechanixCloud.kt MAX_INVESTIGATION_STATE_CHARS
-const LOOP_BREAKER_MIN_TEXT_TURNS = 5;
-const LOOP_BREAKER_MAX_TURNS = 6;
+const LOOP_BREAKER_MIN_TEXT_TURNS = 8;
+const LOOP_BREAKER_MAX_TURNS = 10;
 const LOOP_BREAKER_STALL_TURNS = 2;
 
 if (!GEMINI_API_KEY) {
@@ -1247,7 +1248,7 @@ const DIAGNOSE_RESPONSE_SCHEMA = {
     hasTargetBox: {
       type: Type.BOOLEAN,
       description:
-        "True ONLY if a current photo is attached AND the pictured part IS primaryDiagnosis (or the exact check part requested). False if diagnosing a different component not pictured (e.g., do not box the reservoir when diagnosing the pump).",
+        "True when a current photo is attached and it clearly shows the part the user is asking about, even when the message is phrased as a diagnostic/comparison question (for example, 'which catalytic converter...?' or 'take a look'). The requested visible part does not have to be primaryDiagnosis. False only if the requested target is not visibly and confidently identifiable, or if the photo is unrelated. Do not box a reservoir when diagnosing a separate component like a pump.",
     },
     targetPartName: { type: Type.STRING },
     box: {
@@ -1453,13 +1454,16 @@ Think like a seasoned mechanic — read the whole thread carefully and follow th
   - If the user asks how to perform a suggested/pending test (e.g., "I don't know how to do this", "how do I check for spark?", "show me how"): keep hasSuggestedTest = true with that test's exact title, reason, and 2–4 quickResults, and briefly confirm in directAnswer that you're opening the step-by-step guide with YouTube tutorials. (The server controls opening the guide automatically.)
 
 - COMMIT TO ONE STRONG BEST GUESS (NO HEDGING, NO "X OR Y" TITLES):
-  - Drivers hate getting told 3 different parts at 85% confidence. Use bestGuessReasoning to weigh the top 2–3 plausible causes against the vehicle, symptoms, and checks — then PICK THE SINGLE MOST LIKELY CULPRIT as your strong educated guess.
+  - Use bestGuessReasoning to weigh the top 2–3 plausible causes against the vehicle, symptoms, and checks — then PICK THE SINGLE MOST LIKELY CULPRIT as your strong educated guess.
   - Put ONLY that one culprit in primaryDiagnosis (never use "or", "and/or", or "/" to combine two causes). During very early GATHERING_SYMPTOMS when the symptom is too vague to pick one culprit responsibly, leave primaryDiagnosis empty and ask targeted narrowing questions.
   - Write diyOption and mechanicOption strictly for that ONE primaryDiagnosis (never bundle "bleed air or replace pump or replace belt" into the same card).
   - Put 1–3 lower-likelihood backup suspects ONLY in possibleProblems so they stay clearly separate from your main bet.
   - If the user pushes back asking why multiple things were mentioned, own your #1 strongest bet firmly in directAnswer, explain briefly why it's the top suspect, and frame the rest strictly as backup possibilities to check only if the #1 guess turns out fine.
 
 - TRACK INVESTIGATION PHASE, DESCRIPTIVE QUESTIONS & SUGGESTED TEST:
+  - A broad result ("no spark", "no fuel") isolates a system, not a part. Stay at or below 74 until that exact part has failed a test.
+  - If a whole system is dead and the car has two of a part (e.g. two coils), check what they share (power, trigger signal) before blaming either one.
+  - If a part tested good, do not list it as a suspect unless you say why the test could have missed the fault.
   - Set diagnosticPhase accurately: GATHERING_SYMPTOMS (collecting core clues), NARROWING_HYPOTHESES (comparing top suspects), VERIFYING_LEAD_CAUSE (one decisive check left), CONFIRMED (confidence >= 80 with evidence), INCONCLUSIVE_INSPECT_SHOP (remote checks exhausted — recommend in-person shop inspection), PART_LOCATION (helping locate a component), or SAFETY_STOP (confirmed DO_NOT_DRIVE hazard).
   - Populate confirmedFactsUpdate with 0–3 concise newly verified facts from this turn, and ruledOutCauses with any eliminated culprits.
   - Score confidence (0–100) honestly based on how strongly you back your #1 guess right now.
@@ -1468,14 +1472,15 @@ Think like a seasoned mechanic — read the whole thread carefully and follow th
     - whatsNeeded: 1–3 **descriptive, self-contained plain-English questions** (1–2 full sentences each — NEVER terse stubs like "Any spark?" or "Check fuel?"). Every question MUST clearly explain: (1) specifically what to check, look, or listen for (no unexplained jargon), (2) when/where to observe it (e.g., key turned to ON before cranking vs. while cranking, cold vs. warmed up), and (3) briefly why you need that detail (what competing cause it separates). Example: "When you turn the key to ON just before cranking (with the radio and fan off), do you hear a faint 2-second humming sound from near the back seat/fuel tank, or is it completely silent? That helps tell me whether the fuel pump is priming or if we should look at the fuel pump relay/ignition side first."
     - optionalPhotoTip: At most 1 short optional photo tip if helpful (for fluid tanks, suggest shining a flashlight from the side rather than front flash). Empty if not needed.
     - hasSuggestedTest & suggestedTest: Whenever one of your next checks requires a simple hands-on procedure a beginner might not know how to do (e.g., "Check for Spark", "Listen for Fuel Pump Prime", "Check Ignition Fuse & Relay", "Test Battery Voltage"), set hasSuggestedTest = true and fill in suggestedTest.title (short clear name), suggestedTest.reason (1 sentence explaining what it rules in/out), and suggestedTest.quickResults (2–4 tap-to-send outcome labels like "Strong blue spark", "Weak/orange spark", "No spark at all", "Could not tell"). Only suggest a safe, practical non-destructive check — leave hasSuggestedTest = false for pure verbal questions ("When did it start?") or active fire/fuel-leak emergencies.
-  - If the user asks where a part/cap/reservoir is located, set isPartLocationHelp = true, diagnosticPhase = "PART_LOCATION" (confidence under 80).
+  - Treat a current photo plus a question about a part as an implicit request to locate/show the part whenever the user asks what it is, which one, where it is, to look at it, or whether it could cause a symptom. Do not require words like "locate", "mark", or "draw". Answer the question normally AND return a target box for the specifically requested visible part, even when the user frames the request as diagnosis or comparison rather than location. Set isPartLocationHelp = true only when locating the part is the main request; do not force a location-only answer for a diagnostic question.
+  - If the user asks which component would or would not trigger a warning light if it failed (including catalytic converters and the check-engine light), answer the comparison directly and, when a current photo is attached, return a box for the visible requested target even though this is not worded as a location request. This photo annotation requirement is independent of diagnosticPhase, isPartLocationHelp, and primaryDiagnosis. For catalytic converter questions, do not claim that a converter will or will not trigger a warning based solely on its apparent position; warning behavior depends on the failure and vehicle monitoring strategy. If the converter itself is hidden by shields, do not box a broad shield/undertray area—say it is not visible and request a photo with the relevant exhaust section exposed.
   - If the user wants a mechanic, feels unsafe, lacks tools/time, or asks for options now, set forceShowOptions = true and recommendedChoice = "MECHANIC".
 
 - CLEAN, SPECIFIC VISION READING:
   - For fluid reservoirs, fill out fluidObservationReasoning FIRST: list COLD vs. HOT marks separately, the user's temperature context, any flash washout/glare, and where the dark liquid surface sits relative to the matching marks. Mark "LOW" only when clearly below the matching MIN line; pick "UNCLEAR" if glare or clustered markings make it uncertain.
   - For battery terminals, verify flush seating on the post vs. lifted/loose/corroded; don't guess positive vs. negative without visual proof.
   - If NO current photo is attached this turn, leave visualSummary empty, hasTargetBox = false, targetPartName empty, and box all zeros.
-  - If a current photo IS attached: write one concrete factual sentence in visualSummary (e.g., actual line/part state — never filler like "showing fluid levels"). Only set hasTargetBox = true when the pictured part IS primaryDiagnosis or the specific part the user needs to inspect — do NOT box a fluid reservoir when diagnosing a separate component like a pump.
+  - If a current photo IS attached: write one concrete factual sentence in visualSummary (e.g., actual line/part state — never filler like "showing fluid levels"). If the user asks about a pictured part, set hasTargetBox = true when that requested part is visible and confidently identifiable, even if the message is phrased as a symptom question, comparison, or "take a look" request rather than an explicit location request. Do not require the part to be primaryDiagnosis when the user's explicit target is a different visible component. Do NOT box a fluid reservoir when diagnosing a separate component like a pump. Identify the exact requested component using the vehicle details and photo; set targetPartName to that exact component and box the smallest practical area that contains the visible component (or its directly-overlying cover if the component is hidden beneath it). The client will preserve the uploaded photo and draw a thin red rectangle from the returned coordinates; do not describe or imply that you edited the image yourself. For requests about multiple parts, box a clearly visible requested target when identifiable; never use one large box over an undertray, heat shield, or general region to imply that hidden converters are located there. If the photo does not expose the actual requested parts, set hasTargetBox = false, clear targetPartName, and explain what view is needed.
 
 - SAFETY:
   - Set severity = "DO_NOT_DRIVE", diagnosticPhase = "SAFETY_STOP", and isConfirmedPhysicalHazard = true ONLY for genuine hazards: oil pressure warning / bone-dry dipstick, brake failure or brake fluid leak, steering/wheel detachment failure, boiling overheating / temp gauge in red, flashing check engine light, fuel leak, fire/smoke, arcing/melting/swollen battery, deployed airbag, or jack collapse.
@@ -1575,6 +1580,43 @@ async function runDiagnosisDraft({
   );
   const raw = parseAiJson(response);
   return normalizeDiagnoseDraft(raw, { hasCurrentImage, hasPreviousImage });
+}
+
+async function runFocusedPhotoAnnotation({ model, imageParts, carInfo, message }) {
+  const prompt = `You are locating a vehicle component in the CURRENT user photo for an app that draws a red rectangle over the original photo. Vehicle: ${carInfo || "not specified"}. User asks: ${message}
+
+Return whether the exact component the user is asking about is visible and confidently identifiable in this photo. This is a PHOTO-ANNOTATION task regardless of whether the user said locate, which one, could it cause a symptom, or asked a diagnostic question. If visible, return hasTargetBox=true, its exact component name, and the tightest practical bounding box in 0-1000 image coordinates. If multiple components are asked about, box the clearly visible requested component(s) only if the schema can represent them; otherwise box the single component that best answers the user's question. If the actual component is hidden by a shield or undertray, do not box that cover or guess a location: return false. Do not claim to edit the image; the app will draw the rectangle. Preserve the photo; do not invent vehicle parts or coordinates.`;
+  const response = await generateWithRetry({
+    model,
+    contents: [{ role: "user", parts: [...imageParts, { text: prompt }] }],
+    config: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          hasTargetBox: { type: Type.BOOLEAN },
+          targetPartName: { type: Type.STRING },
+          box: {
+            type: Type.OBJECT,
+            properties: {
+              ymin: { type: Type.NUMBER }, xmin: { type: Type.NUMBER },
+              ymax: { type: Type.NUMBER }, xmax: { type: Type.NUMBER },
+            },
+            required: ["ymin", "xmin", "ymax", "xmax"],
+          },
+        },
+        required: ["hasTargetBox", "targetPartName", "box"],
+      },
+    },
+  }, 1);
+  const raw = parseAiJson(response);
+  return sanitizeBoundingBox(raw.box, true, Boolean(raw.hasTargetBox)) .hasTargetBox
+    ? {
+        hasTargetBox: true,
+        targetPartName: String(raw.targetPartName || "").trim(),
+        box: sanitizeBoundingBox(raw.box, true, true).box,
+      }
+    : { hasTargetBox: false, targetPartName: "", box: { ymin: 0, xmin: 0, ymax: 0, xmax: 0 } };
 }
 
 function formatDraftForJudge(draft, confirmedPhysicalHazard) {
@@ -1684,11 +1726,12 @@ Your job is to FIND real flaws and resolve contradictions — do NOT rubber-stam
 
 Always inspect the raw evidence FIRST (any attached photo pixels, vehicle info, full conversation history, investigation state, and latest user message), THEN audit the draft(s) against this checklist:
 1. PHOTO & FLUID ACCURACY: If a fluid tank is pictured, re-read COLD vs HOT labels, user temperature context (cold vs hot), glare/flash washout, and the dark liquid surface line yourself. Catch false "LOW" calls, filler captions (like "showing fluid levels"), or wrong labels.
-2. TARGET BOX MATCH: Only allow hasTargetBox = true when a CURRENT photo is attached AND the pictured part actually IS primaryDiagnosis (or the exact inspection target). Turn hasTargetBox = false if a draft boxed a reservoir while blaming a separate part like a pump.
+2. TARGET BOX MATCH: When a CURRENT photo is attached and the user asks about a pictured component (including "which one", "what is this", "could this cause", "take a look", or a warning-light comparison), set hasTargetBox = true and return coordinates for the requested component if it is individually visible and confidently identifiable. This is independent of primaryDiagnosis, diagnosticPhase, and isPartLocationHelp. Do not turn off a valid requested-part box just because the user did not say "locate". Turn hasTargetBox = false if the target is hidden or ambiguous; reject broad boxes over shields or undertrays that imply hidden components are visible. Never invent coordinates.
 3. SINGLE BEST GUESS (NO HEDGING): primaryDiagnosis must name EXACTLY ONE culprit — never "or", "and/or", or "/" (or empty during early GATHERING_SYMPTOMS). Both diyOption and mechanicOption summaries must cover ONLY that one culprit (no "bleed air or replace pump or belt" bundling). Runner-up causes belong ONLY in possibleProblems.
 4. LISTEN, DESCRIPTIVE QUESTIONS & NO RE-ASKING: Catch ignored user corrections, missed answers to the user's question (must be answered plainly first in directAnswer), or follow-up questions already answered/asked earlier in the thread or investigation state. Verify diagnosticPhase matches the evidence (do not mark CONFIRMED under 80% confidence). Ensure every item in whatsNeeded is a DESCRIPTIVE, self-contained plain-English question explaining WHAT to check/look/listen for, WHEN/WHERE to notice it, and WHY it matters (rewrite terse stubs like "Check spark?" or "Any leaks?").
 5. SUGGESTED TEST CHECK: If the next step asks the user to run a hands-on check a beginner might not know (like testing spark, listening for fuel pump prime, checking a fuse/relay), ensure suggestedTest is populated cleanly with a short title, 1-sentence reason, and 2-4 crisp quickResults. Clear suggestedTest (suggestedTestEnabled = false) if it repeats a test the user just completed/skipped, if no hands-on procedure is needed, or during active fire/fuel-leak emergencies.
 6. ACCURACY, SPELLING & SAFETY: Fix typos (e.g., "Srench set" -> "Wrench set"), mismatched tools, fabricated exact OEM part numbers/torque specs/capacities, and over- or under-stated severity. Reserve DO_NOT_DRIVE + isConfirmedPhysicalHazard = true + SAFETY_STOP strictly for genuine acute hazards.
+7. EVIDENCE & SYSTEM-LEVEL CHECKS: Broad results ("no spark", "no fuel") isolate a system, not a part — keep confidence <= 74 until that exact part failed a test (and keep descriptive whatsNeeded + suggestedTest for the next check). If a whole system is dead on a dual-component layout (e.g., two coils/distributors), check shared causes (power, trigger signal, timing belt) before blaming one unit. If a part tested good, remove it from possibleProblems unless you explain why that test could miss the fault.
 
 PATCH RULES (CRITICAL):
 - Your patch fields apply ON TOP of DRAFT A only.
@@ -2142,6 +2185,7 @@ app.get("/health", (_req, res) => {
       "suggestedTestOnDemand",
       "testGuideEndpoint",
       "loopBreaker",
+      "evidenceGate",
       "unlockedDiyWithWarnings",
       "descriptiveWhatsNeeded",
       "referencePhoto",
@@ -2455,6 +2499,32 @@ app.post("/diagnose", handleImageUpload, async (req, res) => {
       console.log(`[TripleCheck] Skipped (${gate.reason})`);
     }
 
+    // Run a focused vision pass when a photo question names a component but the
+    // diagnosis/verifier did not return a box. The annotation result is kept
+    // independent from primaryDiagnosis and diagnosticPhase.
+    const asksAboutVisiblePart = /\b(?:which|where|what|locate|show|mark|draw|look|identify|point(?:\s+out)?|could\s+.*cause)\b/i.test(message) &&
+      /\b(?:cat(?:alytic)?\s+converter|converter|sensor|pump|hose|belt|battery|reservoir|cap|part|component|brake|exhaust|filter|valve|alternator|starter)\b/i.test(message);
+    if (hasCurrentImage && asksAboutVisiblePart && !data.hasTargetBox) {
+      try {
+        const annotation = await runFocusedPhotoAnnotation({
+          model: GEMINI_VISION_MODEL,
+          imageParts,
+          carInfo,
+          message,
+        });
+        if (annotation.hasTargetBox) {
+          data.hasTargetBox = true;
+          data.targetPartName = annotation.targetPartName;
+          data.box = annotation.box;
+          console.log(`[PhotoAnnotation] Added focused box for ${annotation.targetPartName || "requested part"}`);
+        } else {
+          console.log("[PhotoAnnotation] Requested part not confidently visible; leaving photo unmarked");
+        }
+      } catch (annotationErr) {
+        console.warn("[PhotoAnnotation] Focused annotation failed:", annotationErr?.message || annotationErr);
+      }
+    }
+
     // Extract temporary state-update arrays before stripping them from the response payload
     const confirmedFactsUpdate = dedupeStringArray(data.confirmedFactsUpdate, 3);
     const ruledOutCauses = dedupeStringArray(data.ruledOutCauses, 3);
@@ -2517,6 +2587,11 @@ app.post("/diagnose", handleImageUpload, async (req, res) => {
       .slice(0, 3);
     data.whatsNeeded = dedupeStringArray(data.whatsNeeded, 3);
 
+    const heldByGate = applyEvidenceGate(data, {
+      userTexts: [...priorUserTexts, message],
+      completedTestTitle,
+    });
+
     // Finalize diagnosticPhase, loopBreakerTriggered, and diagnosticStatus consistently with MechanixCloud.kt
     const defaultOpenPhase =
       userTurnCount <= 1
@@ -2566,6 +2641,8 @@ app.post("/diagnose", handleImageUpload, async (req, res) => {
         primaryNorm.length > 0 &&
         primaryNorm === normalizeComparableText(priorState.leadingHypothesis);
       const stalledTurn =
+        !heldByGate &&
+        !completedTestTitle &&
         !hasCurrentImage &&
         priorState.lastConfidence > 0 &&
         data.confidence < priorState.lastConfidence + 10 &&

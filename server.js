@@ -9,7 +9,7 @@ dotenv.config();
 
 const app = express();
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-helium";
 const GEMINI_VISION_MODEL = process.env.GEMINI_VISION_MODEL || GEMINI_MODEL;
 
 // Verifier & triple-check settings (defaults reuse the active model with separate QA jobs)
